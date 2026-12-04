@@ -1,10 +1,10 @@
 #!/bin/sh
-# Všetko, čo má tento server mimo gitu, v jednom archíve: súbory mimo gitu (README.md,
-# „Súbory mimo gitu“), účet a certifikáty Let's Encrypt a dump oboch databáz (vzory eForm:
+# Všetko, čo má tento server mimo gitu, v jednom archíve: súbory mimo gitu
+# (docs/konfiguracia.md), účet a certifikáty Let's Encrypt a dump oboch databáz (vzory eForm:
 # bez nich prvá synchronizácia trvá hodiny).
 #
 # Na serveri v adresári projektu: bin/backup [--no-db]
-# Späť na čistý server: bin/restore ARCHÍV (README.md, „Záloha a obnova“).
+# Späť na čistý server: bin/restore ARCHÍV (docs/zaloha.md).
 # Archív obsahuje PSK, keys a salt: uchovávať ako heslo.
 set -eu
 # Ako root: súbory mimo gitu patria rootovi a potrebuje to aj Docker. Inak sa spustí znova cez sudo

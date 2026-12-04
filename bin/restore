@@ -1,6 +1,6 @@
 #!/bin/sh
 # Vráti archív z bin/backup na čistý server a všetko spustí.
-# Predtým: predpoklady (README.md, „Predpoklady na serveri“) a naklonované toto repo.
+# Predtým: predpoklady (docs/predpoklady.md) a naklonované toto repo.
 # Pri tej istej verejnej IP ostáva tunel aj prístup na FIX u NASES; nová IP ich potrebuje nanovo.
 #
 # V adresári projektu: bin/restore ARCHÍV [--no-start]
@@ -47,7 +47,7 @@ confirm() { # "otázka" a|n (default odpoveď)
 
 [ -f "$archive" ] || die "archív $archive neexistuje"
 if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
-  die "najprv treba Docker s pluginom compose: README.md, „Predpoklady na serveri“"
+  die "najprv treba Docker s pluginom compose: docs/predpoklady.md"
 fi
 project=${COMPOSE_PROJECT_NAME:-$(sed -n 's/^name: //p' docker-compose.yml | head -n 1)}
 [ -n "$project" ] || die "v docker-compose.yml chýba názov projektu"

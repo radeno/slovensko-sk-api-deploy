@@ -3,7 +3,7 @@
 * 2
 * 2.*
 
-# Secrets a dáta servera: nikdy do gitu (README.md, „Súbory mimo gitu“)
+# Secrets a dáta servera: nikdy do gitu (docs/konfiguracia.md)
 .env
 .env_*
 !.env_*.example

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Vytvorí súbory mimo gitu (README.md, „Súbory mimo gitu“): .env, secrets/govnet_psk, .env_staging
+# Vytvorí súbory mimo gitu (docs/konfiguracia.md): .env, secrets/govnet_psk, .env_staging
 # a .env_production. Pýta sa len na to, čo sa líši podľa nasadenia, hlavne na údaje od NASES.
 # docker-compose.yml a haproxy.cfg sú v gite; konfiguráciu IPsec vytvorí z .env kontajner ipsec
 # pri štarte.
@@ -189,10 +189,10 @@ subjects() {
 
 # Inštalácia Dockeru je na tom, kto pripravuje server (každý Linux ju robí inak).
 if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
-  die "najprv treba Docker s pluginom compose: README.md, „Predpoklady na serveri“"
+  die "najprv treba Docker s pluginom compose: docs/predpoklady.md"
 fi
 
-say "slovensko-sk-api-deploy: súbory mimo gitu (README.md)."
+say "slovensko-sk-api-deploy: súbory mimo gitu (docs/konfiguracia.md)."
 say "Enter nechá hodnotu v [zátvorkách], - nechá hodnotu prázdnu."
 
 # --- .env -------------------------------------------------------------------------
@@ -201,7 +201,7 @@ section ".env: slovensko-sk-api, domény a tunel do GovNetu"
 [ ! -f .env ] || note "existujúci .env: jeho hodnoty sú default"
 old() { env_val .env "$1"; }
 
-# free a premium sa nastavujú rovnako; líši sa len image (README.md, „Free alebo premium“).
+# free a premium sa nastavujú rovnako; líši sa len image (README.md).
 def=
 case $(old API_IMAGE) in
   "$PREMIUM_IMAGE" | "$PREMIUM_IMAGE":*) def=premium ;;
@@ -221,7 +221,7 @@ ask PRODUCTION_HOST "API pre ÚPVS PROD (production), doména" "$(old PRODUCTION
 ask WIREGUARD_HOST "WireGuard VPN, doména (alebo IP) tohto servera" "$(old WIREGUARD_HOST)" check_host
 ask LETSENCRYPT_EMAIL "E-mail pre Let's Encrypt (upozornenia na koniec platnosti)" "$(old LETSENCRYPT_EMAIL)" check_email
 
-say "Od NASES (XLS k IPsec tunelu; README.md, „Od NASES“):"
+say "Od NASES (XLS k IPsec tunelu; docs/konfiguracia.md):"
 detected=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
 def=$(old GOVNET_LOCAL)
 ask GOVNET_LOCAL "Verejná IPv4 tohto servera (NASES: záložka „IPsec LAN to LAN“, „Remote VPN gateway IP address ( ES site )“)" "${def:-$detected}" check_public
@@ -405,7 +405,7 @@ check_security() { # staging|production fix|prod
   f=.env_$1
   dir=security_$1
   if [ ! -d "$dir" ]; then
-    warn "chýba $dir/: skopírujte ho zo starého servera alebo vytvorte (README.md, „Certifikáty a keys“)"
+    warn "chýba $dir/: skopírujte ho zo starého servera alebo vytvorte (docs/certifikaty.md)"
     return 0
   fi
   need "$dir/api_token_$1.public.pem" "public key API tokenov"
@@ -421,7 +421,7 @@ check_security() { # staging|production fix|prod
     note "-   $dir/obo_token_$1.private.pem nie je (treba len pre prihlásenie cez proxy)"
   fi
 }
-section "Certifikáty a keys (README.md, „Certifikáty a keys“)"
+section "Certifikáty a keys (docs/certifikaty.md)"
 check_security staging fix
 check_security production prod
 
