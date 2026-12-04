@@ -1,0 +1,259 @@
+# slovensko-sk-api pre ÚPVS FIX (staging) a PROD (production) so všetkým, čo potrebuje
+# na hoste: IPsec tunel do GovNetu, HAProxy, nginx-proxy a WireGuard.
+# Všetko tu je rovnaké na každom serveri; čo sa líši (adresy od NASES, domény, keys),
+# je v .env, .env_staging, .env_production a v súboroch vedľa nich. Nasadenie: README.md.
+
+# Názov projektu: podľa neho sa volajú volumes (databázy, certifikáty).
+name: slovensko-sk-api
+
+x-logging: &logging
+  # Log rotation: Docker logy kontajnerov sám nemaže, najviac 3 × 10 MB na kontajner.
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-upvs-hosts: &upvs-hosts
+  # API volá ÚPVS cez HAProxy na hoste (host-gateway = docker0 gateway).
+  - "eschranka.upvsfixnew.gov.sk:host-gateway"
+  - "uir.upvsfixnew.gov.sk:host-gateway"
+  - "usr.upvsfixnew.gov.sk:host-gateway"
+  - "iamwse.upvsfix.gov.sk:host-gateway"
+  - "eschranka1.slovensko.sk:host-gateway"
+  - "uir.slovensko.sk:host-gateway"
+  - "usr.slovensko.sk:host-gateway"
+  - "iamwse.slovensko.sk:host-gateway"
+
+x-api-staging: &api-staging
+  # free alebo premium slovensko-sk-api (.env, bin/setup); nastavenie je rovnaké.
+  image: ${API_IMAGE:?}
+  restart: unless-stopped
+  logging: *logging
+  volumes:
+    - ./security_staging:/app/security
+  depends_on:
+    - postgresstaging
+    - redis_staging
+  extra_hosts: *upvs-hosts
+  env_file:
+    - .env_staging
+  environment: &env-staging
+    DATABASE_URL: postgres://postgres:postgres@postgresstaging:5432/slovensko-sk-api
+    REDIS_URL: redis://redis_staging:6379
+
+x-api-production: &api-production
+  image: ${API_IMAGE:?}
+  restart: unless-stopped
+  logging: *logging
+  volumes:
+    - ./security_production:/app/security
+  depends_on:
+    - postgresproduction
+    - redis_production
+  extra_hosts: *upvs-hosts
+  env_file:
+    - .env_production
+  environment: &env-production
+    DATABASE_URL: postgres://postgres:postgres@postgresproduction:5432/slovensko-sk-api
+    REDIS_URL: redis://redis_production:6379
+
+services:
+  # --- Host network: tunel do GovNetu a cesta dnu a von ---------------------
+
+  ipsec:
+    build: ./ipsec
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      GOVNET_LOCAL: ${GOVNET_LOCAL:?}
+      GOVNET_PEER: ${GOVNET_PEER:?}
+      GOVNET_PEER_ID: ${GOVNET_PEER_ID:?}
+      GOVNET_SUBNET: ${GOVNET_SUBNET:?}
+      GOVNET_REMOTE_SUBNET: ${GOVNET_REMOTE_SUBNET:?}
+      UPVS_FIX_SOURCE: ${UPVS_FIX_SOURCE:?}
+      UPVS_PROD_SOURCE: ${UPVS_PROD_SOURCE:?}
+    secrets:
+      - govnet_psk
+
+  haproxy:
+    image: haproxy:3.2-alpine
+    network_mode: host
+    # Port 443 otvorí ako root, potom beží ako haproxy (haproxy.cfg, global).
+    user: root
+    restart: unless-stopped
+    logging: *logging
+    volumes:
+      - ./haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    environment:
+      # docker0 gateway, kam ukazuje host-gateway; iná len pri zmenenom bip v Dockeri.
+      UPVS_PROXY_BIND: ${UPVS_PROXY_BIND:-172.17.0.1}
+      UPVS_FIX_SOURCE: ${UPVS_FIX_SOURCE:?}
+      UPVS_PROD_SOURCE: ${UPVS_PROD_SOURCE:?}
+      # Služby ÚPVS v GovNete (od NASES): IAM = STS 8581 a WS 7017.
+      UPVS_FIX_IAM: ${UPVS_FIX_IAM:?}
+      UPVS_FIX_ESCHRANKA: ${UPVS_FIX_ESCHRANKA:?}
+      UPVS_FIX_UIR: ${UPVS_FIX_UIR:?}
+      UPVS_FIX_USR: ${UPVS_FIX_USR:?}
+      UPVS_PROD_IAM: ${UPVS_PROD_IAM:?}
+      UPVS_PROD_ESCHRANKA: ${UPVS_PROD_ESCHRANKA:?}
+      UPVS_PROD_UIR: ${UPVS_PROD_UIR:?}
+      UPVS_PROD_USR: ${UPVS_PROD_USR:?}
+
+  nginx-proxy:
+    image: nginxproxy/nginx-proxy:alpine
+    restart: unless-stopped
+    logging: *logging
+    ports:
+      - "80:80"
+      # Len pre HAProxy (verejný 443); nie do internetu.
+      - "127.0.0.1:8443:443"
+    volumes:
+      - nginx_certs:/etc/nginx/certs:ro
+      - nginx_vhost:/etc/nginx/vhost.d
+      - ./docker/nginx_proxy_settings.conf:/etc/nginx/proxy.conf
+      - nginx_html:/usr/share/nginx/html
+      - /var/run/docker.sock:/tmp/docker.sock:ro
+
+  nginx-proxy-acme:
+    image: nginxproxy/acme-companion
+    restart: unless-stopped
+    logging: *logging
+    # Potrebuje nginx-proxy (jeho volumes, po novom certifikáte ho načíta znova);
+    # reštartuje sa s ním.
+    depends_on:
+      nginx-proxy:
+        condition: service_started
+        restart: true
+    volumes_from:
+      - nginx-proxy
+    volumes:
+      - nginx_certs:/etc/nginx/certs:rw
+      - nginx_acme:/etc/acme.sh
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      DEFAULT_EMAIL: ${LETSENCRYPT_EMAIL:?}
+
+  # VPN pre ľudí, ktorí pracujú na FIX (FIX púšťa len IP tohto servera).
+  wireguard:
+    # Zafixovaná verzia; aktualizovať vedome (pri novej sa môže zmeniť konfigurácia klientov).
+    image: lscr.io/linuxserver/wireguard@sha256:e191c5d8a7141c02c35a07fcdb69b4407eff012ba9d81b64a936d35a65304a72
+    restart: unless-stopped
+    logging: *logging
+    cap_add:
+      - NET_ADMIN
+      - SYS_MODULE
+    sysctls:
+      net.ipv4.conf.all.src_valid_mark: 1
+    ports:
+      - "51820:51820/udp"
+    volumes:
+      - ./wireguard:/config
+      - /lib/modules:/lib/modules
+    environment:
+      TZ: Etc/UTC
+      PUID: 1000
+      PGID: 1000
+      SERVERURL: ${WIREGUARD_HOST:?}
+      SERVERPORT: 51820
+      PEERS: 1
+      PEERDNS: auto
+      INTERNAL_SUBNET: 10.13.13.0
+      ALLOWEDIPS: 0.0.0.0/0
+      LOG_CONFS: "true"
+      PERSISTENTKEEPALIVE_PEERS: ""
+
+  # --- Staging: ÚPVS FIX -----------------------------------------------------
+
+  postgresstaging:
+    image: postgres:12-alpine
+    restart: unless-stopped
+    logging: *logging
+    volumes:
+      - postgres_staging:/var/lib/postgresql/data
+    expose:
+      - "5432"
+    environment:
+      POSTGRES_PASSWORD: postgres
+
+  redis_staging:
+    image: redis:5-alpine
+    restart: unless-stopped
+    logging: *logging
+    volumes:
+      - redis_staging:/data
+    expose:
+      - "6379"
+
+  web_staging:
+    <<: *api-staging
+    expose:
+      - "3000"
+    environment:
+      <<: *env-staging
+      VIRTUAL_HOST: ${STAGING_HOST:?}
+      VIRTUAL_PORT: 3000
+      SERVER_TOKENS: "off"
+      LETSENCRYPT_HOST: ${STAGING_HOST:?}
+      LETSENCRYPT_EMAIL: ${LETSENCRYPT_EMAIL:?}
+
+  # Synchronizácia eForm (EFORM_SYNC_SUBJECT v .env_staging): clock plánuje úlohy
+  # (denne o 5:00), worker ich vykonáva.
+  clock_staging:
+    <<: *api-staging
+    command: bundle exec clockwork config/clock.rb
+
+  worker_staging:
+    <<: *api-staging
+    command: bundle exec rake jobs:work
+
+  # --- Production: ÚPVS PROD -------------------------------------------------
+
+  postgresproduction:
+    image: postgres:12-alpine
+    restart: unless-stopped
+    logging: *logging
+    volumes:
+      - postgres_production:/var/lib/postgresql/data
+    expose:
+      - "5432"
+    environment:
+      POSTGRES_PASSWORD: postgres
+
+  redis_production:
+    image: redis:5-alpine
+    restart: unless-stopped
+    logging: *logging
+    volumes:
+      - redis_production:/data
+    expose:
+      - "6379"
+
+  web_production:
+    <<: *api-production
+    expose:
+      - "3000"
+    environment:
+      <<: *env-production
+      VIRTUAL_HOST: ${PRODUCTION_HOST:?}
+      VIRTUAL_PORT: 3000
+      SERVER_TOKENS: "off"
+      LETSENCRYPT_HOST: ${PRODUCTION_HOST:?}
+      LETSENCRYPT_EMAIL: ${LETSENCRYPT_EMAIL:?}
+
+secrets:
+  govnet_psk:
+    file: ./secrets/govnet_psk
+
+volumes:
+  postgres_staging:
+  postgres_production:
+  redis_staging:
+  redis_production:
+  nginx_html:
+  nginx_certs:
+  nginx_vhost:
+  nginx_acme:

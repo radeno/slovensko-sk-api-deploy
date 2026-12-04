@@ -1,0 +1,73 @@
+#!/bin/sh
+# Testy skriptov z bin/ v kontajneroch; na počítači treba len Docker (a git).
+#
+#   test/run                 všetky skupiny
+#   test/run setup tty       len vybrané: lint setup tty compose backup
+#   DISTROS="ubuntu:24.04 alpine:3.22" test/run setup
+#
+# Testuje pracovnú kópiu (aj necommitnuté zmeny), nikdy súbory mimo gitu (.env, keys…).
+set -u
+cd "$(dirname "$0")/.." || exit 2
+root=$PWD
+groups=${*:-lint setup tty compose backup}
+DISTROS=${DISTROS:-ubuntu:24.04 debian:13 alpine:latest}
+
+command -v docker >/dev/null 2>&1 || { echo "chyba: testy potrebujú Docker" >&2; exit 2; }
+git rev-parse --git-dir >/dev/null 2>&1 || { echo "chyba: test/run spúšťajte v klone repa" >&2; exit 2; }
+
+# Pracovný adresár: pri Docker Desktop musí byť v zdieľanej ceste (TMPDIR na macOS je).
+work=$(mktemp -d "${TMPDIR:-/tmp}/sskapi-test.XXXXXX") || exit 2
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/src" "$work/out"
+git ls-files -co --exclude-standard | while IFS= read -r f; do
+  [ -f "$f" ] || continue
+  mkdir -p "$work/src/$(dirname "$f")" && cp -p "$f" "$work/src/$f"
+done
+
+failed=
+run() { # skupina popis docker-run-argumenty…
+  _g=$1 _d=$2; shift 2
+  printf '\n== %s: %s\n' "$_g" "$_d"
+  if ! docker run --rm -v "$work/src:/src:ro" -v "$root/test:/t:ro" "$@"; then failed="$failed $_g($_d)"; fi
+}
+
+for g in $groups; do
+  case $g in
+    lint)
+      printf '\n== lint: shellcheck\n'
+      if docker run --rm -e LANG=C.UTF-8 -v "$work/src:/mnt:ro" -w /mnt koalaman/shellcheck:v0.10.0 -x -f gcc \
+        bin/setup bin/check bin/backup bin/restore ipsec/entrypoint.sh test/run test/lib.sh test/cases/*.sh test/stub/docker; then
+        echo "  OK"
+      else
+        failed="$failed lint"
+      fi
+      ;;
+    setup)
+      for img in $DISTROS; do run setup "$img" "$img" sh /t/cases/setup.sh; done
+      ;;
+    tty)
+      run tty debian:13 debian:13 sh /t/cases/tty.sh
+      ;;
+    compose)
+      run compose docker:cli -v "$work/out:/out" docker:cli sh /t/cases/compose.sh
+      printf '\n== compose: haproxy -c s adresami z .env\n'
+      { grep -E '^(UPVS_|GOVNET_)' "$work/out/.env"; echo UPVS_PROXY_BIND=127.0.0.1; } >"$work/out/haproxy.env" 2>/dev/null
+      if docker run --rm --env-file "$work/out/haproxy.env" -v "$work/src/haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro" \
+        haproxy:3.2-alpine haproxy -c -V -f /usr/local/etc/haproxy/haproxy.cfg; then
+        echo "  OK"
+      else
+        failed="$failed compose(haproxy)"
+      fi
+      ;;
+    backup)
+      run backup "záloha a obnova" -v /var/run/docker.sock:/var/run/docker.sock -v "$work:$work" docker:cli \
+        sh /t/cases/backup.sh "$work" "sskapi-test-$$"
+      ;;
+    *) echo "neznáma skupina: $g (lint setup tty compose backup)" >&2; exit 2 ;;
+  esac
+done
+
+echo
+if [ -z "$failed" ]; then echo "Všetky testy prešli."; exit 0; fi
+echo "Zlyhali:$failed"
+exit 1

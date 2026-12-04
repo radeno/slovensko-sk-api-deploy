@@ -1,0 +1,486 @@
+#!/bin/sh
+# Vytvorí súbory mimo gitu (README.md, „Súbory mimo gitu“): .env, secrets/govnet_psk, .env_staging
+# a .env_production. Pýta sa len na to, čo sa líši podľa nasadenia, hlavne na údaje od NASES.
+# docker-compose.yml a haproxy.cfg sú v gite; konfiguráciu IPsec vytvorí z .env kontajner ipsec
+# pri štarte.
+#
+# Na serveri v adresári projektu: bin/setup
+# Dá sa spustiť znova: súčasné hodnoty sú default (Enter ich nechá), zmenený súbor sa najprv
+# uloží ako SÚBOR.<čas>.bak a existujúce .env_staging/.env_production sa len skontrolujú.
+# Nič nespúšťa; príkazy na spustenie vypíše na konci.
+set -eu
+# Ako root: súbory mimo gitu patria rootovi a potrebuje to aj Docker. Inak sa spustí znova cez sudo
+# (spýta sa na heslo, ak ho používateľ má) alebo doas.
+if [ "$(id -u)" -ne 0 ]; then
+  if command -v sudo >/dev/null 2>&1; then exec sudo sh "$0" "$@"; fi
+  if command -v doas >/dev/null 2>&1; then exec doas sh "$0" "$@"; fi
+  echo "chyba: spustite ako root (sudo ani doas tu nie je)" >&2
+  exit 1
+fi
+cd "$(dirname "$0")/.." || exit 2
+umask 077
+
+STAMP=$(date +%Y%m%d-%H%M%S)
+problems=0
+
+say() { printf '%s\n' "$*"; }
+section() { printf '\n== %s\n' "$*"; }
+note() { printf '  %s\n' "$*"; }
+warn() { printf '  ! %s\n' "$*"; problems=$((problems + 1)); }
+die() { printf 'chyba: %s\n' "$*" >&2; exit 1; }
+
+if [ -t 0 ]; then
+  trap 'stty echo 2>/dev/null' EXIT
+  trap 'stty echo 2>/dev/null; exit 130' INT TERM
+fi
+
+# --- Hodnoty a kontroly -----------------------------------------------------------
+
+# Posledná hodnota PREMENNEJ v súbore env, bez úvodzoviek (prázdna, ak chýba).
+env_val() {
+  [ -f "$1" ] || return 0
+  sed -n "s/^$2=//p" "$1" | tail -n 1 | sed "s/^'\(.*\)'\$/\1/; s/^\"\(.*\)\"\$/\1/"
+}
+
+# PREMENNÁ=hodnota do súboru env; v apostrofoch (bez dosadzovania), keď má aj iné znaky.
+env_line() {
+  case $2 in
+    *"'"*) die "$1 obsahuje apostrof: zapíšte ho do súboru ručne" ;;
+    *[!A-Za-z0-9_.:/@+=,-]*) printf "%s='%s'\n" "$1" "$2" ;;
+    *) printf '%s=%s\n' "$1" "$2" ;;
+  esac
+}
+
+random_hex() { od -An -tx1 -N"$1" /dev/urandom | tr -d ' \n'; }
+
+is_ipv4() {
+  printf '%s' "$1" | grep -qE '^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$'
+}
+# shellcheck disable=SC2086 # zámerne rozdelené podľa IFS=.
+ip2int() { (IFS=.; set -- $1; echo $((($1 << 24) + ($2 << 16) + ($3 << 8) + $4))); }
+int2ip() { echo "$((($1 >> 24) & 255)).$((($1 >> 16) & 255)).$((($1 >> 8) & 255)).$(($1 & 255))"; }
+mask() { echo $(((0xFFFFFFFF << (32 - $1)) & 0xFFFFFFFF)); }
+in_subnet() { # ip cidr
+  [ $(($(ip2int "$1") & $(mask "${2#*/}"))) -eq $(($(ip2int "${2%/*}") & $(mask "${2#*/}"))) ]
+}
+nth_addr() { int2ip $(($(ip2int "${1%/*}") + $2)); } # cidr n
+is_private() {
+  for _r in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 127.0.0.0/8; do
+    if in_subnet "$1" "$_r"; then return 0; fi
+  done
+  return 1
+}
+
+check_host() {
+  printf '%s' "$1" | grep -qE '^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$'
+}
+check_email() { printf '%s' "$1" | grep -qE '^[^@ ]+@[^@ ]+\.[^@ ]+$'; }
+check_ipv4() { is_ipv4 "$1"; }
+check_public() {
+  is_ipv4 "$1" || return 1
+  if is_private "$1"; then
+    note "$1 nie je verejná adresa; NASES potrebuje verejnú IPv4, z ktorej ide tunel"
+  fi
+}
+check_cidr() {
+  case $1 in */*) ;; *) return 1 ;; esac
+  is_ipv4 "${1%/*}" || return 1
+  printf '%s' "${1#*/}" | grep -qE '^[0-9]{1,2}$' || return 1
+  if [ "${1#*/}" -lt 8 ] || [ "${1#*/}" -gt 28 ]; then
+    note "subnet musí mať aspoň 16 adries (/28)"
+    return 1
+  fi
+  _n=$(ip2int "${1%/*}")
+  _net=$((_n & $(mask "${1#*/}")))
+  if [ "$_net" -ne "$_n" ]; then
+    note "to nie je prvá adresa subnetu; nemysleli ste $(int2ip "$_net")/${1#*/}?"
+    return 1
+  fi
+}
+check_source() {
+  if is_ipv4 "$1" && in_subnet "$1" "$GOVNET_SUBNET"; then return 0; fi
+  note "musí to byť adresa z $GOVNET_SUBNET"
+  return 1
+}
+FREE_IMAGE=ghcr.io/slovensko-digital/slovensko-sk-api
+PREMIUM_IMAGE=ghcr.io/slovensko-digital/premium-slovensko-sk-api
+check_edition() { case $1 in free | premium) return 0 ;; *) return 1 ;; esac; }
+check_upvs() {
+  if is_ipv4 "$1" && in_subnet "$1" "$GOVNET_REMOTE_SUBNET"; then return 0; fi
+  note "musí to byť adresa z $GOVNET_REMOTE_SUBNET"
+  return 1
+}
+check_subject() { [ -z "$1" ] || printf '%s' "$1" | grep -qE '^[A-Za-z0-9_.-]+$'; }
+
+# --- Otázky -----------------------------------------------------------------------
+
+# ask PREMENNÁ "otázka" default kontrola: Enter vezme default, „-“ nechá hodnotu prázdnu.
+ask() {
+  while :; do
+    if [ -n "$3" ]; then printf '%s [%s]: ' "$2" "$3"; else printf '%s: ' "$2"; fi
+    IFS= read -r _a || die "vstup skončil"
+    [ -t 0 ] || say "$_a"
+    _a=$(printf '%s' "$_a" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    case $_a in
+      '') _a=$3 ;;
+      -) _a= ;;
+    esac
+    if $4 "$_a"; then
+      eval "$1=\$_a"
+      return 0
+    fi
+    note "neplatná hodnota, ešte raz"
+  done
+}
+
+# read_secret PREMENNÁ "otázka": zadávanie sa nezobrazuje.
+read_secret() {
+  printf '%s: ' "$2"
+  if [ -t 0 ]; then
+    stty -echo
+    IFS= read -r _s || die "vstup skončil"
+    stty echo
+    printf '\n'
+  else
+    IFS= read -r _s || die "vstup skončil"
+    say '***'
+  fi
+  _s=$(printf '%s' "$_s" | tr -d '\r')
+  eval "$1=\$_s"
+}
+
+confirm() { # "otázka" a|n (default odpoveď)
+  while :; do
+    if [ "$2" = a ]; then printf '%s [A/n]: ' "$1"; else printf '%s [a/N]: ' "$1"; fi
+    IFS= read -r _a || die "vstup skončil"
+    [ -t 0 ] || say "$_a"
+    case $(printf '%s' "$_a" | tr -d '\r' | tr '[:upper:]' '[:lower:]') in
+      '') [ "$2" = a ]; return ;;
+      a | ano | áno | Áno | y | yes) return 0 ;;
+      n | nie | no) return 1 ;;
+    esac
+  done
+}
+
+# install_file SÚBOR NOVÝ: nahradí SÚBOR NOVÝM; odlišný pôvodný uloží ako SÚBOR.<čas>.bak.
+install_file() {
+  if [ -f "$1" ] && cmp -s "$1" "$2"; then
+    rm -f "$2"
+    note "$1: bez zmeny"
+    return 0
+  fi
+  if [ -f "$1" ]; then
+    cp -p "$1" "$1.$STAMP.bak"
+    note "pôvodný $1 uložený ako $1.$STAMP.bak"
+  fi
+  mv "$2" "$1"
+  chmod 600 "$1"
+  note "$1: zapísaný"
+}
+
+# Subjekty STS podľa keystorov v ADRESÁR/sts: {sub}_{fix|prod}.keystore
+subjects() {
+  for _f in "$1"/sts/*_"$2".keystore; do
+    [ -e "$_f" ] || continue
+    _f=${_f##*/}
+    echo "${_f%_"$2".keystore}"
+  done
+}
+
+# Inštalácia Dockeru je na tom, kto pripravuje server (každý Linux ju robí inak).
+if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
+  die "najprv treba Docker s pluginom compose: README.md, „Predpoklady na serveri“"
+fi
+
+say "slovensko-sk-api-deploy: súbory mimo gitu (README.md)."
+say "Enter nechá hodnotu v [zátvorkách], - nechá hodnotu prázdnu."
+
+# --- .env -------------------------------------------------------------------------
+
+section ".env: slovensko-sk-api, domény a tunel do GovNetu"
+[ ! -f .env ] || note "existujúci .env: jeho hodnoty sú default"
+old() { env_val .env "$1"; }
+
+# free a premium sa nastavujú rovnako; líši sa len image (README.md, „Free alebo premium“).
+def=
+case $(old API_IMAGE) in
+  "$PREMIUM_IMAGE" | "$PREMIUM_IMAGE":*) def=premium ;;
+  "$FREE_IMAGE" | "$FREE_IMAGE":*) def=free ;;
+esac
+ask edition "slovensko-sk-api: free (verejný image) alebo premium (predplatné slovensko.digital)" "$def" check_edition
+image=$FREE_IMAGE
+if [ "$edition" = premium ]; then image=$PREMIUM_IMAGE; fi
+API_IMAGE=$(old API_IMAGE)
+case $API_IMAGE in
+  "$image":*) note "image $API_IMAGE (ponechaný aj s tagom)" ;;
+  *) API_IMAGE=$image:latest ;;
+esac
+
+ask STAGING_HOST "API pre ÚPVS FIX (staging), doména" "$(old STAGING_HOST)" check_host
+ask PRODUCTION_HOST "API pre ÚPVS PROD (production), doména" "$(old PRODUCTION_HOST)" check_host
+ask WIREGUARD_HOST "WireGuard VPN, doména (alebo IP) tohto servera" "$(old WIREGUARD_HOST)" check_host
+ask LETSENCRYPT_EMAIL "E-mail pre Let's Encrypt (upozornenia na koniec platnosti)" "$(old LETSENCRYPT_EMAIL)" check_email
+
+say "Od NASES (XLS k IPsec tunelu; README.md, „Od NASES“):"
+detected=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+def=$(old GOVNET_LOCAL)
+ask GOVNET_LOCAL "Verejná IPv4 tohto servera (NASES: záložka „IPsec LAN to LAN“, „Remote VPN gateway IP address ( ES site )“)" "${def:-$detected}" check_public
+if [ -n "$detected" ] && [ "$detected" != "$GOVNET_LOCAL" ]; then
+  note "tento server odosiela z $detected; nový server = nový tunel od NASES"
+fi
+ask GOVNET_PEER "VPN gateway NASES (NASES: záložka „IPsec LAN to LAN“)" "$(old GOVNET_PEER)" check_ipv4
+ask GOVNET_PEER_ID "IKE identita VPN gateway NASES (NASES: záložka „IPsec LAN to LAN“)" "$(old GOVNET_PEER_ID)" check_ipv4
+ask GOVNET_SUBNET "Náš subnet (NASES: záložka „Základné údaje“, „Pridelený koordinovaný rozsah pre služby v tuneloch ES“)" \
+  "$(old GOVNET_SUBNET)" check_cidr
+def=$(old UPVS_FIX_SOURCE)
+if ! { is_ipv4 "$def" && in_subnet "$def" "$GOVNET_SUBNET"; }; then def=$(nth_addr "$GOVNET_SUBNET" 5); fi
+ask UPVS_FIX_SOURCE "Source IP pre FIX, 5. adresa subnetu (NASES: záložka „Integračné a aplikačné endpointy“, „Rozhranie ES TunelIP“, FIX)" "$def" check_source
+def=$(old UPVS_PROD_SOURCE)
+if ! { is_ipv4 "$def" && in_subnet "$def" "$GOVNET_SUBNET"; }; then def=$(nth_addr "$GOVNET_SUBNET" 10); fi
+ask UPVS_PROD_SOURCE "Source IP pre PROD, 10. adresa subnetu (NASES: „Rozhranie ES TunelIP“, PROD)" "$def" check_source
+[ "$UPVS_FIX_SOURCE" != "$UPVS_PROD_SOURCE" ] || die "source IP pre FIX a PROD sa musia líšiť"
+
+say "ÚPVS za tunelom (NASES: záložka „Integračné a aplikačné endpointy“, riadky podľa služby):"
+ask GOVNET_REMOTE_SUBNET "ÚPVS subnet na druhej strane tunela (NASES: záložka „IPsec LAN to LAN“)" "$(old GOVNET_REMOTE_SUBNET)" check_cidr
+for env in FIX PROD; do
+  for svc in IAM ESCHRANKA UIR USR; do
+    case $svc in
+      IAM) label="IAM, STS 8581 a WS 7017 (NASES: „IAM-STS“)" ;;
+      ESCHRANKA) label="eSchránka (NASES: „schranka - EKR“)" ;;
+      UIR) label="UIR (NASES: „UIR (URP, URZ - BPM)“)" ;;
+      USR) label="USR (NASES: „USR (SB-Ext. Zbernica)“)" ;;
+    esac
+    ask "UPVS_${env}_$svc" "  $env $label" "$(old "UPVS_${env}_$svc")" check_upvs
+  done
+done
+
+known='API_IMAGE|STAGING_HOST|PRODUCTION_HOST|WIREGUARD_HOST|LETSENCRYPT_EMAIL|GOVNET_LOCAL|GOVNET_PEER|GOVNET_PEER_ID|GOVNET_SUBNET|UPVS_FIX_SOURCE|UPVS_PROD_SOURCE|GOVNET_REMOTE_SUBNET|UPVS_(FIX|PROD)_(IAM|ESCHRANKA|UIR|USR)'
+others=
+if [ -f .env ]; then
+  others=$(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' .env | grep -vE "^($known)=" || true)
+fi
+tmp=$(mktemp .env.tmp.XXXXXX)
+{
+  say "# Hodnoty tohto nasadenia (bin/setup; čo je čo: .env.example)."
+  say
+  say "# slovensko-sk-api $edition"
+  env_line API_IMAGE "$API_IMAGE"
+  say
+  env_line STAGING_HOST "$STAGING_HOST"
+  env_line PRODUCTION_HOST "$PRODUCTION_HOST"
+  env_line WIREGUARD_HOST "$WIREGUARD_HOST"
+  env_line LETSENCRYPT_EMAIL "$LETSENCRYPT_EMAIL"
+  say
+  say "# Tunel do GovNetu (NASES); pre-shared key je v secrets/govnet_psk"
+  env_line GOVNET_LOCAL "$GOVNET_LOCAL"
+  env_line GOVNET_PEER "$GOVNET_PEER"
+  env_line GOVNET_PEER_ID "$GOVNET_PEER_ID"
+  env_line GOVNET_SUBNET "$GOVNET_SUBNET"
+  env_line UPVS_FIX_SOURCE "$UPVS_FIX_SOURCE"
+  env_line UPVS_PROD_SOURCE "$UPVS_PROD_SOURCE"
+  say
+  say "# ÚPVS za tunelom (NASES)"
+  env_line GOVNET_REMOTE_SUBNET "$GOVNET_REMOTE_SUBNET"
+  for env in FIX PROD; do
+    for svc in IAM ESCHRANKA UIR USR; do
+      eval "env_line UPVS_${env}_$svc \"\$UPVS_${env}_$svc\""
+    done
+  done
+  if [ -n "$others" ]; then
+    say
+    say "# Ponechané z predchádzajúceho .env"
+    say "$others"
+  fi
+} >"$tmp"
+install_file .env "$tmp"
+
+# --- secrets/govnet_psk -----------------------------------------------------------
+
+section "secrets/govnet_psk: pre-shared key (PSK) tunela (NASES ho pošle zvlášť)"
+mkdir -p secrets
+chmod 700 secrets
+if [ -s secrets/govnet_psk ] && ! confirm "  PSK už existuje. Nahradiť ho?" n; then
+  note "secrets/govnet_psk: ponechaný"
+else
+  while :; do
+    read_secret psk "  PSK"
+    if [ -z "$psk" ]; then note "prázdny, ešte raz"; continue; fi
+    if [ -t 0 ]; then
+      read_secret psk2 "  PSK znova"
+      if [ "$psk" != "$psk2" ]; then note "líšia sa, ešte raz"; continue; fi
+    fi
+    break
+  done
+  case $psk in
+    " "* | *" ") note "PSK začína alebo končí medzerou: uložený presne tak, ako bol zadaný" ;;
+  esac
+  tmp=$(mktemp secrets/govnet_psk.tmp.XXXXXX)
+  printf '%s\n' "$psk" >"$tmp"
+  install_file secrets/govnet_psk "$tmp"
+fi
+
+# --- .env_staging, .env_production ------------------------------------------------
+
+setup_api() { # staging|production fix|prod
+  f=.env_$1
+  dir=security_$1
+  section "$f: slovensko-sk-api pre ÚPVS $(printf '%s' "$2" | tr '[:lower:]' '[:upper:]')"
+  subs=$(subjects "$dir" "$2")
+  only=
+  if [ -n "$subs" ]; then
+    note "keystory STS v $dir/sts: $(printf '%s' "$subs" | tr '\n' ' ')"
+    case $subs in
+      *"
+"*) ;;
+      *) only=$subs ;;
+    esac
+  fi
+
+  if [ -f "$f" ]; then
+    note "$f existuje: ponechaný (nanovo ho vytvoríte, keď ho presuniete inam a spustíte bin/setup)"
+    for k in RAILS_ENV UPVS_ENV SECRET_KEY_BASE; do
+      [ -n "$(env_val "$f" $k)" ] || warn "$f: $k je prázdne"
+    done
+    [ "$(env_val "$f" UPVS_ENV)" = "$2" ] || warn "$f: UPVS_ENV má byť $2"
+    if [ "$1" = staging ] && ! grep -q '^EFORM_SYNC_SUBJECT=' "$f"; then
+      if confirm "  Chýba EFORM_SYNC_SUBJECT. Doplniť (denná synchronizácia eForm)?" a; then
+        ask sync "  EFORM_SYNC_SUBJECT" "$(env_val "$f" STS_HEALTH_SUBJECT)" check_subject
+        cp -p "$f" "$f.$STAMP.bak"
+        { say "# Denná synchronizácia eForm (clock_staging, worker_staging)"; env_line EFORM_SYNC_SUBJECT "$sync"; } >>"$f"
+        note "$f: EFORM_SYNC_SUBJECT doplnený (pôvodný uložený ako $f.$STAMP.bak)"
+      fi
+    fi
+    return 0
+  fi
+
+  read_secret skb "  SECRET_KEY_BASE (pri presune servera zo starého $f; Enter = nový, len pri novej inštalácii)"
+  if [ -z "$skb" ]; then
+    skb=$(random_hex 64)
+    note "SECRET_KEY_BASE: vygenerovaný"
+  fi
+  ks_salt=
+  pk_salt=
+  if [ "$2" = prod ]; then
+    if [ -n "$subs" ]; then
+      note "Heslá týchto keystorov sa odvodzujú z UPVS_KS_SALT a UPVS_PK_SALT: skopírujte oba zo starého $f."
+      while [ -z "$ks_salt" ]; do read_secret ks_salt "  UPVS_KS_SALT"; done
+      while [ -z "$pk_salt" ]; do read_secret pk_salt "  UPVS_PK_SALT"; done
+    else
+      ks_salt=$(random_hex 32)
+      pk_salt=$(random_hex 32)
+      note "V $dir/sts ešte nie sú keystory: vygenerované nové salt. Heslá nového keystoru pre {sub}:"
+      note "  hex SHA1 z {UPVS_KS_SALT}:{sub} a {UPVS_PK_SALT}:{sub} (INSTALL.md slovensko-sk-api)"
+    fi
+  fi
+  ask sts "  STS_HEALTH_SUBJECT, {sub} keystoru, ktorý kontroluje /health" "$only" check_subject
+  ask sso "  SSO_PROXY_SUBJECT, {sub} pre prihlásenie cez proxy (prázdne = nepoužíva sa)" "" check_subject
+  sync=
+  if [ "$1" = staging ]; then
+    ask sync "  EFORM_SYNC_SUBJECT, {sub} pre dennú synchronizáciu eForm (- = vypnutá)" "$sts" check_subject
+  fi
+
+  tmp=$(mktemp "$f.tmp.XXXXXX")
+  {
+    say "# slovensko-sk-api pre ÚPVS $2 (bin/setup; čo je čo: $f.example)"
+    env_line RAILS_ENV "$1"
+    env_line UPVS_ENV "$2"
+    env_line SECRET_KEY_BASE "$skb"
+    env_line UPVS_KS_SALT "$ks_salt"
+    env_line UPVS_PK_SALT "$pk_salt"
+    env_line STS_HEALTH_SUBJECT "$sts"
+    env_line SSO_PROXY_SUBJECT "$sso"
+    if [ "$1" = staging ]; then env_line EFORM_SYNC_SUBJECT "$sync"; fi
+  } >"$tmp"
+  install_file "$f" "$tmp"
+}
+setup_api staging fix
+setup_api production prod
+
+# --- Súbory, ktoré sa kopírujú, nie zadávajú --------------------------------------
+
+need() { # súbor popis
+  if [ -s "$1" ]; then note "ok  $1"; else warn "chýba $1 ($2)"; fi
+}
+check_security() { # staging|production fix|prod
+  f=.env_$1
+  dir=security_$1
+  if [ ! -d "$dir" ]; then
+    warn "chýba $dir/: skopírujte ho zo starého servera alebo vytvorte (README.md, „Certifikáty a keys“)"
+    return 0
+  fi
+  need "$dir/api_token_$1.public.pem" "public key API tokenov"
+  need "$dir/tls/upvs_$2.truststore" "TLS certifikáty ÚPVS"
+  seen=
+  for k in STS_HEALTH_SUBJECT SSO_PROXY_SUBJECT EFORM_SYNC_SUBJECT; do
+    s=$(env_val "$f" $k)
+    case " $seen " in *" $s "*) continue ;; esac
+    seen="$seen $s"
+    if [ -n "$s" ]; then need "$dir/sts/${s}_$2.keystore" "keystore STS pre $k"; fi
+  done
+  if [ ! -s "$dir/obo_token_$1.private.pem" ]; then
+    note "-   $dir/obo_token_$1.private.pem nie je (treba len pre prihlásenie cez proxy)"
+  fi
+}
+section "Certifikáty a keys (README.md, „Certifikáty a keys“)"
+check_security staging fix
+check_security production prod
+
+section "WireGuard"
+if [ -n "$(ls -A wireguard 2>/dev/null)" ]; then
+  note "wireguard/ existuje: jeho keys a klienti ostanú"
+else
+  note "wireguard/ je prázdny: prvý štart vygeneruje nové keys a QR kód pre klienta."
+  note "Presúvate server? Najprv skopírujte wireguard/ zo starého, až potom docker compose up."
+fi
+
+# --- Tento server -----------------------------------------------------------------
+
+section "Tento server"
+if command -v getent >/dev/null 2>&1; then
+  for h in "$STAGING_HOST" "$PRODUCTION_HOST" "$WIREGUARD_HOST"; do
+    if is_ipv4 "$h"; then continue; fi
+    a=$(getent ahostsv4 "$h" | awk 'NR == 1 { print $1 }')
+    if [ "$a" = "$GOVNET_LOCAL" ]; then
+      note "ok  DNS $h -> $a"
+    else
+      warn "DNS $h -> ${a:-nič}, má byť $GOVNET_LOCAL (potrebuje to Let's Encrypt aj VPN)"
+    fi
+  done
+fi
+if command -v systemctl >/dev/null 2>&1; then
+  for s in haproxy strongswan-starter strongswan; do
+    if systemctl is-active -q "$s" 2>/dev/null; then
+      warn "beží systémová služba $s a drží port 443 alebo IPsec: systemctl disable --now $s"
+    fi
+  done
+fi
+if docker compose config -q; then note "ok  docker compose config"; else warn "docker compose config zlyhal (vyššie)"; fi
+pullable() { docker manifest inspect "$API_IMAGE" >/dev/null 2>&1; }
+if ! pullable && [ "$edition" = premium ]; then
+  note "image $API_IMAGE sa nedá stiahnuť: premium potrebuje docker login ghcr.io"
+  note "(používateľ GitHubu a token s read:packages, https://github.com/settings/tokens)"
+  if [ -t 0 ] && confirm "  Prihlásiť sa teraz?" a; then docker login ghcr.io || true; fi
+fi
+if pullable; then
+  note "ok  image $API_IMAGE sa dá stiahnuť"
+else
+  warn "image $API_IMAGE sa nedá stiahnuť (premium: docker login ghcr.io; inak sieťové spojenie)"
+fi
+
+# --- Ďalej ------------------------------------------------------------------------
+
+section "Ďalej"
+fresh=1
+if docker volume inspect slovensko-sk-api_postgres_staging >/dev/null 2>&1; then fresh=0; fi
+note "docker compose build"
+if [ "$fresh" = 1 ]; then
+  note "docker compose run --rm web_staging bundle exec rails db:create db:migrate"
+  note "docker compose run --rm web_production bundle exec rails db:create db:migrate"
+fi
+note "docker compose up -d && bin/check"
+if [ "$problems" -eq 0 ]; then
+  say "Žiadne problémy."
+else
+  say "Problémov: $problems (označené !). bin/setup sa dá spustiť znova."
+  exit 1
+fi

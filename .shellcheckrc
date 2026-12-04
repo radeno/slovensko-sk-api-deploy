@@ -1,0 +1,6 @@
+# shellcheck pre bin/ a ipsec/ (test/run lint, GitHub Actions)
+shell=sh
+# Slovenské úvodzovky „…“ v hláškach sú zámerné.
+disable=SC1111
+# Premenné nastavuje ask/read_secret cez eval; shellcheck to nevidí.
+disable=SC2154

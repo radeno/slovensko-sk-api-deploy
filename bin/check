@@ -1,0 +1,75 @@
+#!/bin/sh
+# Kontrola bežiaceho nasadenia, nič nemení: služby, porty, ÚPVS cez tunel.
+# Na serveri: bin/check   (pri probléme skončí s kódom 1)
+set -u
+# Ako root: súbory mimo gitu patria rootovi a potrebuje to aj Docker. Inak sa spustí znova cez sudo
+# (spýta sa na heslo, ak ho používateľ má) alebo doas.
+if [ "$(id -u)" -ne 0 ]; then
+  if command -v sudo >/dev/null 2>&1; then exec sudo sh "$0" "$@"; fi
+  if command -v doas >/dev/null 2>&1; then exec doas sh "$0" "$@"; fi
+  echo "chyba: spustite ako root (sudo ani doas tu nie je)" >&2
+  exit 1
+fi
+cd "$(dirname "$0")/.." || exit 2
+
+failed=0
+ok() { printf '  \342\234\223 %s\n' "$*"; }
+bad() { printf '  \342\234\227 %s\n' "$*"; failed=1; }
+val() { sed -n "s/^$1=//p" .env 2>/dev/null | tail -n 1; }
+
+echo "Služby"
+docker compose ps --all --format '{{.Service}}	{{.Status}}' | while IFS='	' read -r service status; do
+  case "$status" in
+    Up*) ok "$service  $status" ;;
+    *) printf '  \342\234\227 %s  %s\n' "$service" "$status" ;;
+  esac
+done
+docker compose ps --all --format '{{.Status}}' | grep -qv '^Up' && failed=1
+
+echo "Porty"
+listening=$(ss -ltnu)
+port() { if echo "$listening" | grep -qE "$1"; then ok "$2"; else bad "$2"; fi; }
+port '0\.0\.0\.0:443 ' 'verejný 443 (haproxy)'
+port '0\.0\.0\.0:80 ' 'verejný 80 (nginx-proxy, Let'"'"'s Encrypt)'
+port '127\.0\.0\.1:8443 ' '8443 len pre haproxy'
+echo "$listening" | grep -qE '(0\.0\.0\.0|\*|\[::\]):8443 ' && bad '8443 je otvorený do internetu'
+port '172\.17\.0\.1:8581 ' 'ÚPVS STS pre kontajnery (172.17.0.1:8581)'
+port ':51820 ' 'WireGuard 51820/udp'
+port ':4500 ' 'IPsec 500, 4500/udp'
+
+# /health prinúti API volať ÚPVS (STS), čím sa zároveň nadviaže tunel.
+echo "Health (API volá ÚPVS STS cez tunel)"
+for host in $(val STAGING_HOST) $(val PRODUCTION_HOST); do
+  result=$(curl -s -m 60 "https://$host/health" | python3 -c '
+import json, sys
+try:
+    j = json.load(sys.stdin)
+except Exception:
+    print("bez JSON"); sys.exit()
+failing = [k for k, v in (j.get("checks") or {}).items() if any(c.get("status") != "pass" for c in v)]
+print(j.get("status"), *failing)')
+  case "$result" in
+    pass) ok "$host" ;;
+    *) bad "$host: $result" ;;
+  esac
+done
+
+echo "IPsec"
+if docker compose ps --status running --services 2>/dev/null | grep -qx ipsec; then
+  sas=$(docker compose exec -T ipsec swanctl --list-sas 2>/dev/null)
+  if echo "$sas" | grep -q ESTABLISHED; then ok 'IKE ESTABLISHED'; else bad 'IKE nie je ESTABLISHED'; fi
+  if echo "$sas" | grep -q INSTALLED; then ok 'CHILD_SA INSTALLED'; else bad 'CHILD_SA nie je INSTALLED'; fi
+else
+  bad 'ipsec nebeží'
+fi
+policies=$(ip xfrm policy 2>/dev/null)
+if echo "$policies" | grep -q "dst $(val GOVNET_REMOTE_SUBNET)"; then
+  ok 'IPsec policy v jadre'
+else
+  bad 'v jadre nie je IPsec policy'
+fi
+echo "$policies" | grep -qE '^src 100\.0\.0\.0/8 dst 100\.0\.0\.0/8' \
+  && bad 'bypass policy pre 100.0.0.0/8: spojenia na ÚPVS by obišli tunel'
+
+if [ "$failed" -eq 0 ]; then echo "OK"; else echo "PROBLÉM (vyššie)"; fi
+exit "$failed"

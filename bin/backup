@@ -1,0 +1,104 @@
+#!/bin/sh
+# Všetko, čo má tento server mimo gitu, v jednom archíve: súbory mimo gitu (README.md,
+# „Súbory mimo gitu“), účet a certifikáty Let's Encrypt a dump oboch databáz (vzory eForm:
+# bez nich prvá synchronizácia trvá hodiny).
+#
+# Na serveri v adresári projektu: bin/backup [--no-db]
+# Späť na čistý server: bin/restore ARCHÍV (README.md, „Záloha a obnova“).
+# Archív obsahuje PSK, keys a salt: uchovávať ako heslo.
+set -eu
+# Ako root: súbory mimo gitu patria rootovi a potrebuje to aj Docker. Inak sa spustí znova cez sudo
+# (spýta sa na heslo, ak ho používateľ má) alebo doas.
+if [ "$(id -u)" -ne 0 ]; then
+  if command -v sudo >/dev/null 2>&1; then exec sudo sh "$0" "$@"; fi
+  if command -v doas >/dev/null 2>&1; then exec doas sh "$0" "$@"; fi
+  echo "chyba: spustite ako root (sudo ani doas tu nie je)" >&2
+  exit 1
+fi
+cd "$(dirname "$0")/.." || exit 2
+umask 077
+
+note() { printf '  %s\n' "$*"; }
+die() { printf 'chyba: %s\n' "$*" >&2; exit 1; }
+
+with_db=1
+case ${1:-} in
+  '') ;;
+  --no-db) with_db=0 ;;
+  *) die "použitie: bin/backup [--no-db]" ;;
+esac
+
+if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
+  die "treba Docker s pluginom compose"
+fi
+project=$(docker compose config 2>/dev/null | sed -n 's/^name: //p' | head -n 1)
+[ -n "$project" ] || die "docker compose config zlyhal; spustite bin/backup v adresári projektu"
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/files" "$work/volumes" "$work/db" "$work/reference"
+
+echo "Súbory mimo gitu"
+files=
+for f in .env .env_staging .env_production secrets security_staging security_production wireguard; do
+  if [ -e "$f" ]; then
+    files="$files $f"
+    note "$f"
+  else
+    note "-  $f (nie je)"
+  fi
+done
+[ -n "$files" ] || die "nie je tu žiadny zo súborov mimo gitu: zlý adresár?"
+# shellcheck disable=SC2086 # názvy sú bez medzier
+tar cf - $files | (cd "$work/files" && tar xpf -)
+# Len pre informáciu, bin/restore ho nevracia: používa sa compose z gitu.
+cp docker-compose.yml "$work/reference/"
+
+echo "Let's Encrypt (účet a certifikáty)"
+for v in nginx_certs nginx_acme; do
+  if docker volume inspect "${project}_$v" >/dev/null 2>&1; then
+    docker run --rm -v "${project}_$v:/v:ro" -v "$work/volumes:/b" alpine tar czf "/b/$v.tar.gz" -C /v .
+    note "$v"
+  else
+    note "-  $v (volume ${project}_$v nie je)"
+  fi
+done
+
+if [ "$with_db" = 1 ]; then
+  echo "Databázy"
+  for e in staging production; do
+    svc=postgres$e
+    docker compose ps --status running --services | grep -qx "$svc" \
+      || die "$svc nebeží (docker compose up -d $svc), alebo bin/backup --no-db"
+    docker compose exec -T "$svc" pg_dump -U postgres --create --clean --if-exists slovensko-sk-api \
+      | gzip >"$work/db/$e.sql.gz"
+    gunzip -c "$work/db/$e.sql.gz" | tail -n 5 | grep -q 'PostgreSQL database dump complete' \
+      || die "dump $e je neúplný"
+    note "$e  $(du -h "$work/db/$e.sql.gz" | cut -f 1)"
+  done
+fi
+
+{
+  echo "vytvorený: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "server: $(hostname)  $(sed -n 's/^GOVNET_LOCAL=//p' .env 2>/dev/null)"
+  echo "projekt: $project"
+  echo "súbory:$files"
+  echo "databázy: $([ "$with_db" = 1 ] && echo áno || echo nie)"
+} >"$work/MANIFEST"
+
+mkdir -p backups
+chmod 700 backups
+out=backups/$project-$(date +%Y%m%d-%H%M).tar.gz
+tar czf "$out.tmp" -C "$work" .
+mv "$out.tmp" "$out"
+chmod 600 "$out"
+# Čitateľný len pre toho, kto spustil sudo, aby si ho mohol stiahnuť cez scp.
+if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then chown "$SUDO_USER" backups "$out"; fi
+tar tzf "$out" >/dev/null || die "archív sa nedá prečítať"
+
+echo
+echo "Archív: $PWD/$out  ($(du -h "$out" | cut -f 1))"
+if command -v sha256sum >/dev/null 2>&1; then echo "SHA-256: $(sha256sum "$out" | cut -d ' ' -f 1)"; fi
+echo "Pred preinštalovaním ho skopírujte zo servera, napr. na vašom počítači:"
+echo "  scp ${SUDO_USER:-root}@$(sed -n 's/^GOVNET_LOCAL=//p' .env 2>/dev/null | grep . || hostname):$PWD/$out ."
+echo "Obsahuje PSK, keys a salt: uchovávajte ho ako heslo."

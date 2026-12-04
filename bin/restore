@@ -1,0 +1,138 @@
+#!/bin/sh
+# Vráti archív z bin/backup na čistý server a všetko spustí.
+# Predtým: predpoklady (README.md, „Predpoklady na serveri“) a naklonované toto repo.
+# Pri tej istej verejnej IP ostáva tunel aj prístup na FIX u NASES; nová IP ich potrebuje nanovo.
+#
+# V adresári projektu: bin/restore ARCHÍV [--no-start]
+# Nič neprepíše: súbor, volume alebo databáza, ktoré tu už sú, ostanú.
+set -eu
+# Ako root: súbory mimo gitu patria rootovi a potrebuje to aj Docker. Inak sa spustí znova cez sudo
+# (spýta sa na heslo, ak ho používateľ má) alebo doas.
+if [ "$(id -u)" -ne 0 ]; then
+  if command -v sudo >/dev/null 2>&1; then exec sudo sh "$0" "$@"; fi
+  if command -v doas >/dev/null 2>&1; then exec doas sh "$0" "$@"; fi
+  echo "chyba: spustite ako root (sudo ani doas tu nie je)" >&2
+  exit 1
+fi
+
+usage() { echo "použitie: bin/restore ARCHÍV [--no-start]" >&2; exit 2; }
+archive=
+start=1
+for a; do
+  case $a in
+    --no-start) start=0 ;;
+    -*) usage ;;
+    *) [ -z "$archive" ] || usage; archive=$a ;;
+  esac
+done
+[ -n "$archive" ] || usage
+case $archive in /*) ;; *) archive=$PWD/$archive ;; esac
+cd "$(dirname "$0")/.." || exit 2
+umask 077
+
+section() { printf '\n== %s\n' "$*"; }
+note() { printf '  %s\n' "$*"; }
+die() { printf 'chyba: %s\n' "$*" >&2; exit 1; }
+confirm() { # "otázka" a|n (default odpoveď)
+  while :; do
+    if [ "$2" = a ]; then printf '%s [A/n]: ' "$1"; else printf '%s [a/N]: ' "$1"; fi
+    IFS= read -r _a || die "vstup skončil"
+    case $(printf '%s' "$_a" | tr -d '\r' | tr '[:upper:]' '[:lower:]') in
+      '') [ "$2" = a ]; return ;;
+      a | ano | áno | Áno | y | yes) return 0 ;;
+      n | nie | no) return 1 ;;
+    esac
+  done
+}
+
+[ -f "$archive" ] || die "archív $archive neexistuje"
+if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
+  die "najprv treba Docker s pluginom compose: README.md, „Predpoklady na serveri“"
+fi
+project=${COMPOSE_PROJECT_NAME:-$(sed -n 's/^name: //p' docker-compose.yml | head -n 1)}
+[ -n "$project" ] || die "v docker-compose.yml chýba názov projektu"
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+tar xzf "$archive" -C "$work"
+[ -f "$work/MANIFEST" ] || die "$archive nie je archív z bin/backup"
+section "Archív"
+sed 's/^/  /' "$work/MANIFEST"
+
+section "Súbory mimo gitu"
+for p in "$work"/files/* "$work"/files/.[!.]*; do
+  [ -e "$p" ] || continue
+  f=${p##*/}
+  if [ -e "$f" ]; then
+    note "ponechané, už tu je: $f"
+  else
+    (cd "$work/files" && tar cf - "$f") | tar xpf -
+    note "obnovené: $f"
+  fi
+done
+
+# Doplní, čo staršiemu .env chýba (napr. API_IMAGE, domény), skontroluje ostatné, ponúkne docker login.
+section "bin/setup"
+if ! bin/setup; then
+  confirm "bin/setup hlási problémy (vyššie). Pokračovať aj tak?" n || exit 1
+fi
+
+section "Let's Encrypt (volumes)"
+for t in "$work"/volumes/*.tar.gz; do
+  [ -e "$t" ] || continue
+  v=$(basename "$t" .tar.gz)
+  vol=${project}_$v
+  if docker volume inspect "$vol" >/dev/null 2>&1 \
+    && [ -n "$(docker run --rm -v "$vol:/v:ro" alpine ls -A /v)" ]; then
+    note "ponechané, nie je prázdne: $vol"
+    continue
+  fi
+  docker volume create --label "com.docker.compose.project=$project" \
+    --label "com.docker.compose.volume=$v" "$vol" >/dev/null
+  docker run --rm -v "$vol:/v" -v "$work/volumes:/b:ro" alpine tar xzf "/b/$v.tar.gz" -C /v
+  note "obnovené: $vol"
+done
+
+section "Databázy"
+docker compose up -d postgresstaging postgresproduction
+for e in staging production; do
+  svc=postgres$e
+  i=0
+  until docker compose exec -T "$svc" pg_isready -U postgres -q; do
+    i=$((i + 1))
+    [ "$i" -le 60 ] || die "$svc nenabehol"
+    sleep 1
+  done
+  dump=$work/db/$e.sql.gz
+  if [ ! -f "$dump" ]; then
+    note "$e: archív nemá dump, prázdnu databázu vytvorí štart (rails db:create)"
+  elif docker compose exec -T "$svc" psql -U postgres -Atc \
+    "select 1 from pg_database where datname = 'slovensko-sk-api'" | grep -q 1; then
+    note "$e: ponechaná, databáza už existuje"
+  else
+    gunzip -c "$dump" | docker compose exec -T "$svc" psql -U postgres -d postgres -q -v ON_ERROR_STOP=1 >/dev/null
+    note "$e: obnovená"
+  fi
+done
+
+next="docker compose build
+docker compose run --rm web_staging bundle exec rails db:create db:migrate
+docker compose run --rm web_production bundle exec rails db:create db:migrate
+docker compose up -d"
+if [ "$start" = 0 ]; then
+  section "Ďalej"
+  printf '%s\n' "$next" | sed 's/^/  /'
+  note "potom bin/check"
+  exit 0
+fi
+
+section "Spustenie"
+# db:create existujúcu databázu preskočí; db:migrate doplní zmeny novšieho image.
+printf '%s\n' "$next" | while IFS= read -r cmd; do
+  note "\$ $cmd"
+  sh -c "$cmd" </dev/null
+done
+note "čakám 30 s, kým API nabehne"
+sleep 30
+section "bin/check"
+bin/check || note "niečo ešte nebeží: bin/check znova o minútu (Let's Encrypt môže trvať pár minút)"

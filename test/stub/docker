@@ -1,0 +1,7 @@
+#!/bin/sh
+# Náhrada príkazu docker pre testy bin/setup na distribúciách bez Dockeru: stačí na logiku shellu.
+case "$1 ${2:-}" in
+  "compose version" | "compose config" | "manifest inspect") exit 0 ;;
+  "volume inspect") exit 1 ;;
+esac
+exit 0

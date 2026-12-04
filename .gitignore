@@ -1,0 +1,18 @@
+# macOS a kópie z iCloudu („súbor 2.ext“)
+.DS_Store
+* 2
+* 2.*
+
+# Secrets a dáta servera: nikdy do gitu (README.md, „Súbory mimo gitu“)
+.env
+.env_*
+!.env_*.example
+security/
+security_*/
+secrets/
+wireguard/
+# bin/setup: zálohy a nedokončené zápisy
+*.bak
+*.tmp.*
+# bin/backup
+backups/

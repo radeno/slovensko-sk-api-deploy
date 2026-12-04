@@ -1,0 +1,15 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: test/run (lint, setup na Ubuntu/Debian/Alpine, terminál, compose, záloha a obnova)
+        run: test/run
+        env:
+          DISTROS: ubuntu:24.04 ubuntu:25.10 debian:13 alpine:3.22 alpine:latest
