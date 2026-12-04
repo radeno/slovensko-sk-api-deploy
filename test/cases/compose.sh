@@ -14,7 +14,8 @@ docker compose config >/tmp/cfg
 check "API používa image z .env" has /tmp/cfg "image: ghcr.io/slovensko-digital/slovensko-sk-api:latest"
 check "HAProxy dostane adresy ÚPVS" sh -c 'grep -q "UPVS_FIX_IAM: 100.64.0.11" /tmp/cfg && grep -q "UPVS_PROD_USR: 100.64.0.24" /tmp/cfg'
 check "IPsec dostane ÚPVS subnet" has /tmp/cfg "GOVNET_REMOTE_SUBNET: 100.64.0.0/24"
-cp .env /out/.env
+# .env má práva 600 (root); test HAProxy ho číta mimo kontajnera ako bežný používateľ
+cp .env /out/.env && chmod 644 /out/.env
 sed -i '/^API_IMAGE=/d' .env
 check "bez API_IMAGE compose odmietne" sh -c 'docker compose config -q 2>&1 | grep -q "API_IMAGE"'
 finish

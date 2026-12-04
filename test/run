@@ -52,7 +52,10 @@ for g in $groups; do
       run compose docker:cli -v "$work/out:/out" docker:cli sh /t/cases/compose.sh
       printf '\n== compose: haproxy -c s adresami z .env\n'
       { grep -E '^(UPVS_|GOVNET_)' "$work/out/.env"; echo UPVS_PROXY_BIND=127.0.0.1; } >"$work/out/haproxy.env" 2>/dev/null
-      if docker run --rm --env-file "$work/out/haproxy.env" -v "$work/src/haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro" \
+      if ! grep -q '^UPVS_FIX_IAM=' "$work/out/haproxy.env"; then
+        echo "  chýba .env z testu compose (alebo sa nedá prečítať)"
+        failed="$failed compose(haproxy)"
+      elif docker run --rm --env-file "$work/out/haproxy.env" -v "$work/src/haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro" \
         haproxy:3.2-alpine haproxy -c -V -f /usr/local/etc/haproxy/haproxy.cfg; then
         echo "  OK"
       else

@@ -12,6 +12,8 @@ mkdir -p "$TMPDIR"
 cleanup() {
   for d in "$W/a" "$W/b"; do [ -d "$d" ] && (cd "$d" && docker compose down -v >/dev/null 2>&1); done
   docker volume rm "${COMPOSE_PROJECT_NAME}_nginx_certs" >/dev/null 2>&1
+  # Súbory vytvorené ako root zmazať tu: na Linuxe ich test/run ako bežný používateľ zmazať nevie.
+  cd / && rm -rf "$W/a" "$W/b" "$W/z.tar.gz" "$W/tmp"
 }
 trap cleanup EXIT
 cp -a /src "$W/a" && cd "$W/a" || exit 2
