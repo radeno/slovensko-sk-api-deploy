@@ -2,14 +2,14 @@
 # Testy skriptov z bin/ v kontajneroch; na počítači treba len Docker (a git).
 #
 #   test/run                 všetky skupiny
-#   test/run setup tty       len vybrané: lint setup tty compose backup
+#   test/run setup tty       len vybrané: lint setup tty compose ipsec backup
 #   DISTROS="ubuntu:24.04 alpine:3.22" test/run setup
 #
 # Testuje pracovnú kópiu (aj necommitnuté zmeny), nikdy súbory mimo gitu (.env, keys…).
 set -u
 cd "$(dirname "$0")/.." || exit 2
 root=$PWD
-groups=${*:-lint setup tty compose backup}
+groups=${*:-lint setup tty compose ipsec backup}
 DISTROS=${DISTROS:-ubuntu:24.04 debian:13 alpine:latest}
 
 command -v docker >/dev/null 2>&1 || { echo "chyba: testy potrebujú Docker" >&2; exit 2; }
@@ -62,11 +62,15 @@ for g in $groups; do
         failed="$failed compose(haproxy)"
       fi
       ;;
+    ipsec)
+      run ipsec "strongSwan, aj po reštarte kontajnera" -v /var/run/docker.sock:/var/run/docker.sock -v "$work:$work" \
+        docker:cli sh /t/cases/ipsec.sh "$work" "sskapi-test-ipsec-$$"
+      ;;
     backup)
       run backup "záloha a obnova" -v /var/run/docker.sock:/var/run/docker.sock -v "$work:$work" docker:cli \
         sh /t/cases/backup.sh "$work" "sskapi-test-$$"
       ;;
-    *) echo "neznáma skupina: $g (lint setup tty compose backup)" >&2; exit 2 ;;
+    *) echo "neznáma skupina: $g (lint setup tty compose ipsec backup)" >&2; exit 2 ;;
   esac
 done
 

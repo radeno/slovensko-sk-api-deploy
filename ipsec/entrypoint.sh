@@ -62,13 +62,18 @@ secrets {
 }
 EOF
 
+# Pri reštarte toho istého kontajnera (napr. po reštarte servera) ostávajú súbory z minulého behu:
+# so starým socketom by swanctl nižšie nečakal na nový a skončil s „Connection refused“.
+rm -f /var/run/charon.vici /var/run/charon.pid
+
 # charon beží ako používateľ ipsec a konfiguráciu si sám neprečíta: načíta sa ako root
 # cez vici, keď charon nabehne.
 /usr/lib/strongswan/charon &
 pid=$!
 trap 'kill -TERM "$pid"' TERM INT
 i=0
-until [ -S /var/run/charon.vici ]; do
+until [ -S /var/run/charon.vici ] && swanctl --stats >/dev/null 2>&1; do
+  kill -0 "$pid" 2>/dev/null || { echo "charon skončil pri štarte" >&2; exit 1; }
   i=$((i + 1)); [ "$i" -le 30 ] || { echo "charon nenabehol" >&2; exit 1; }
   sleep 1
 done
