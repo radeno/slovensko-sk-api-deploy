@@ -45,3 +45,11 @@ Všetko beží v Dockeri; na hoste treba len toto:
   ide všetko cez UDP 4500, inak treba aj protokol ESP), UDP 51820 (WireGuard). Na hoste s `ufw` povoliť 443/tcp,
   500/udp a 4500/udp (prípadne ESP) ručne, lebo HAProxy a IPsec sú v host network; porty 80 a 51820 otvára
   Docker sám.
+
+  IPsec stačí povoliť len z VPN gateway NASES (`GOVNET_PEER`): na porty 500 a 4500 inak chodia skenery z internetu
+  (v logu `ipsec` ako odmietnuté IKEv1 `ID_PROT` a `header verification failed`; neškodné, ale zbytočné).
+  Najjednoduchšie vo firewalle poskytovateľa VPS (prežije aj preinštalovanie), alebo na hoste:
+
+  ```sh
+  ufw allow proto udp from <GOVNET_PEER> to any port 500,4500
+  ```

@@ -62,4 +62,14 @@ i=0; : >/tmp/in; while [ $i -lt 21 ]; do echo >>/tmp/in; i=$((i + 1)); done
 answers a "" >>/tmp/in
 bin/setup </tmp/in >/tmp/out 2>&1
 check "chýbajúci EFORM_SYNC_SUBJECT doplnený" line .env_staging "EFORM_SYNC_SUBJECT=sub1"
+
+# Práva: súbory a adresáre so secrets čitateľné pre ostatných sa opravia
+chmod 664 .env_staging
+mkdir -p security_staging/tls wireguard && echo x >security_staging/tls/upvs_fix.truststore && echo x >wireguard/wg0.conf
+chmod 755 security_staging security_staging/tls wireguard && chmod 644 security_staging/tls/upvs_fix.truststore wireguard/wg0.conf
+i=0; : >/tmp/in; while [ $i -lt 21 ]; do echo >>/tmp/in; i=$((i + 1)); done
+bin/setup </tmp/in >/tmp/out 2>&1
+check "práva .env_staging opravené na 600" mode .env_staging 600
+check "security_* a wireguard/ len pre vlastníka" sh -c '[ -z "$(find security_staging wireguard -perm /077)" ]'
+check "oprava práv vypísaná" has /tmp/out ".env_staging: 664 -> 600"
 finish

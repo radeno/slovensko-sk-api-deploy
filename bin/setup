@@ -396,6 +396,30 @@ setup_api() { # staging|production fix|prod
 setup_api staging fix
 setup_api production prod
 
+# --- Práva súborov mimo gitu ------------------------------------------------------
+
+# Obsahujú secrets: čítať ich má len root (compose, API v kontajneri) a vlastník (WireGuard, uid 1000).
+section "Práva súborov mimo gitu"
+fixed=0
+for f in .env .env_staging .env_production secrets/govnet_psk; do
+  [ -e "$f" ] || continue
+  m=$(stat -c %a "$f")
+  if [ "$m" != 600 ]; then
+    chmod 600 "$f"
+    note "$f: $m -> 600"
+    fixed=1
+  fi
+done
+for d in secrets security_staging security_production wireguard; do
+  [ -d "$d" ] || continue
+  if [ -n "$(find "$d" -perm /077 | head -n 1)" ]; then
+    chmod -R go-rwx "$d"
+    note "$d/: odobrané práva pre skupinu a ostatných"
+    fixed=1
+  fi
+done
+[ "$fixed" = 1 ] || note "ok  len pre vlastníka"
+
 # --- Súbory, ktoré sa kopírujú, nie zadávajú --------------------------------------
 
 need() { # súbor popis
