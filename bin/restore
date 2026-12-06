@@ -98,7 +98,9 @@ docker compose up -d postgresstaging postgresproduction
 for e in staging production; do
   svc=postgres$e
   i=0
-  until docker compose exec -T "$svc" pg_isready -U postgres -q; do
+  # Cez TCP: pri prvom štarte image PostgreSQL najprv spustí dočasný server na inicializáciu (len lokálny
+  # socket), potom ho reštartuje; na ten sa pripájať nesmie.
+  until docker compose exec -T "$svc" pg_isready -h 127.0.0.1 -U postgres -q; do
     i=$((i + 1))
     [ "$i" -le 60 ] || die "$svc nenabehol"
     sleep 1

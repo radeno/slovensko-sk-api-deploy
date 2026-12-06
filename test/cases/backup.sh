@@ -23,7 +23,7 @@ answers free a.example.sk b.example.sk c.example.sk me@example.sk 203.0.113.10 1
 mkdir -p wireguard && echo wg >wireguard/wg0.conf
 docker compose up -d postgresstaging postgresproduction >/dev/null 2>&1
 for e in staging production; do
-  i=0; until docker compose exec -T "postgres$e" pg_isready -U postgres -q 2>/dev/null; do i=$((i + 1)); [ $i -lt 60 ] || break; sleep 1; done
+  i=0; until docker compose exec -T "postgres$e" pg_isready -h 127.0.0.1 -U postgres -q 2>/dev/null; do i=$((i + 1)); [ $i -lt 60 ] || break; sleep 1; done
   docker compose exec -T "postgres$e" psql -U postgres -qc 'create database "slovensko-sk-api"'
   docker compose exec -T "postgres$e" psql -U postgres -d slovensko-sk-api -qc "create table t(n int); insert into t select generate_series(1, 500)"
 done
