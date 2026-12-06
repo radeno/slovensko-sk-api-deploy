@@ -41,15 +41,33 @@ Všetko beží v Dockeri; na hoste treba len toto:
   a ak nie, ponúkne prihlásenie. Free image je verejný.
 - **Nástroje:** `git` na repo; `curl`, `python3` a `ss` pre `bin/check`. Minimálne VPS images ich nemusia mať:
   `apt install -y git curl python3 iproute2`, na Alpine `apk add git curl python3 iproute2`.
-- **Firewall** (aj u poskytovateľa VPS): TCP 80 a 443, UDP 500 a 4500 (IPsec; keď je niektorá strana za NAT-om,
-  ide všetko cez UDP 4500, inak treba aj protokol ESP), UDP 51820 (WireGuard). Na hoste s `ufw` povoliť 443/tcp,
-  500/udp a 4500/udp (prípadne ESP) ručne, lebo HAProxy a IPsec sú v host network; porty 80 a 51820 otvára
-  Docker sám.
+- **Firewall** (najlepšie u poskytovateľa VPS, prežije aj preinštalovanie). Prichádzajúce spojenia stačí povoliť takto:
 
-  IPsec stačí povoliť len z VPN gateway NASES (`GOVNET_PEER`): na porty 500 a 4500 inak chodia skenery z internetu
-  (v logu `ipsec` ako odmietnuté IKEv1 `ID_PROT` a `header verification failed`; neškodné, ale zbytočné).
-  Najjednoduchšie vo firewalle poskytovateľa VPS (prežije aj preinštalovanie), alebo na hoste:
+  | Port | Na čo | Odkiaľ |
+  | --- | --- | --- |
+  | TCP 22 | SSH | len z IP správcov, ak sa dá |
+  | TCP 80 | Let's Encrypt (overenie domény), redirect na HTTPS | odkiaľkoľvek |
+  | TCP 443 | HTTPS API (FIX aj PROD) | odkiaľkoľvek, alebo len z aplikácií, ktoré API volajú |
+  | UDP 500, 4500 | IPsec tunel do GovNetu | len z VPN gateway NASES (`GOVNET_PEER`) |
+  | UDP 51820 | WireGuard VPN na prácu s FIX | odkiaľkoľvek (klienti majú rôzne IP) |
+
+  Protokol ESP netreba, ak je niektorá strana za NAT-om a tunel ide cez UDP 4500 (`swanctl --list-sas` ukazuje
+  `TUNNEL-in-UDP`); inak ho povoliť z `GOVNET_PEER`.
+
+  **Neotvárať** (zvonka nie sú dostupné, firewall je druhá poistka): 8443 (nginx-proxy, len `127.0.0.1`), 7017 a 8581
+  (HAProxy pre kontajnery, len `172.17.0.1`), 3000, 5432, 6379 (API, PostgreSQL, Redis, len vnútri Dockeru).
+
+  Odchádzajúce spojenia môžu ostať povolené. Ak ich obmedzujete: UDP 500 a 4500 na `GOVNET_PEER`, TCP 443 na registre
+  images (ghcr.io, Docker Hub) a Let's Encrypt, DNS.
+
+  **`ufw` na hoste:** porty publikované Dockerom (80, 51820) idú mimo `ufw`; HAProxy (443) a IPsec (500, 4500) bežia
+  v host network, preto ich treba v `ufw` povoliť:
 
   ```sh
+  ufw allow 22/tcp
+  ufw allow 443/tcp
   ufw allow proto udp from <GOVNET_PEER> to any port 500,4500
   ```
+
+  Na porty 500 a 4500 bez obmedzenia chodia skenery z internetu (v logu `ipsec` ako odmietnuté IKEv1 `ID_PROT`
+  a `header verification failed`): neškodné, ale zbytočné.
