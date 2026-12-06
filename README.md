@@ -52,7 +52,7 @@ Na serveri v adresári projektu, ako root (`sudo -i`):
 
 | Čo | Ako |
 | --- | --- |
-| kontrola | `bin/check` (služby, porty, `/health` oboch prostredí, tunel) |
+| kontrola | `bin/check` (služby, porty, `/health` oboch prostredí, tunel; [ukážka a riešenie problémov](docs/kontrola.md)) |
 | záloha | `bin/backup` |
 | logy | `docker compose logs --since 1h <služba>` |
 | tunel | `docker compose exec ipsec swanctl --list-sas` |
@@ -66,7 +66,8 @@ Reštart servera netreba riešiť: všetko nabehne samo. Dáta (databázy, certi
 | | |
 | --- | --- |
 | [Predpoklady](docs/predpoklady.md) | používateľ a SSH, VPS, Docker, nástroje, firewall |
-| [Konfigurácia](docs/konfiguracia.md) | čo je napevno, súbory mimo gitu, hodnoty od NASES, nastavenia API |
+| [Konfigurácia](docs/konfiguracia.md) | ukážka `bin/setup`, čo je napevno, súbory mimo gitu, hodnoty od NASES, nastavenia API |
+| [Kontrola](docs/kontrola.md) | `bin/check`: ukážka, čo kontroluje, časté problémy |
 | [Certifikáty a WireGuard](docs/certifikaty.md) | `security_*`, platnosť a obnova, VPN klienti |
 | [Záloha a obnova](docs/zaloha.md) | `bin/backup`, `bin/restore`, preinštalovanie |
 | [Testy](docs/testy.md) | `test/run` a GitHub Actions |
