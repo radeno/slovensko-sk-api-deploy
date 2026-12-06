@@ -39,20 +39,24 @@ port ':4500 ' 'IPsec 500, 4500/udp'
 
 # /health prinúti API volať ÚPVS (STS), čím sa zároveň nadviaže tunel.
 echo "Health (API volá ÚPVS STS cez tunel)"
+body=$(mktemp)
 for host in $(val STAGING_HOST) $(val PRODUCTION_HOST); do
-  result=$(curl -s -m 60 "https://$host/health" | python3 -c '
+  code=$(curl -s -m 60 -o "$body" -w '%{http_code}' "https://$host/health")
+  result=$(python3 -c '
 import json, sys
 try:
     j = json.load(sys.stdin)
 except Exception:
     print("bez JSON"); sys.exit()
 failing = [k for k, v in (j.get("checks") or {}).items() if any(c.get("status") != "pass" for c in v)]
-print(j.get("status"), *failing)')
+print(j.get("status"), *failing)' <"$body")
   case "$result" in
     pass) ok "$host" ;;
+    "bez JSON") bad "$host: HTTP $code bez JSON (API sa po štarte rozbieha 1–2 minúty: skúste bin/check znova)" ;;
     *) bad "$host: $result" ;;
   esac
 done
+rm -f "$body"
 
 echo "IPsec"
 if docker compose ps --status running --services 2>/dev/null | grep -qx ipsec; then
