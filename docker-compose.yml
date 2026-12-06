@@ -38,6 +38,7 @@ x-api-staging: &api-staging
   env_file:
     - .env_staging
   environment: &env-staging
+    # Bez podčiarkovníka: Rails 5.2 v API meno hosta s ním v URL odmietne (preto postgresstaging).
     DATABASE_URL: postgres://postgres:postgres@postgresstaging:5432/slovensko-sk-api
     REDIS_URL: redis://redis_staging:6379
 
