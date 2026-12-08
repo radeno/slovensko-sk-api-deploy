@@ -9,7 +9,8 @@
 | `sts/{sub}_{fix,prod}.keystore` | STS certifikát technického účtu na ÚPVS | `keytool -genkeypair …` a registrácia na portáli ÚPVS (INSTALL.md, časť 4) |
 | `tls/upvs_{fix,prod}.truststore` | TLS certifikáty ÚPVS, ktorým API verí (heslo `password`) | certifikáty zo služieb ÚPVS, `keytool -importcert` |
 
-Platnosť certifikátov:
+Platnosť certifikátov ÚPVS a HTTPS a to, či certifikát každej služby ÚPVS je v truststore, kontroluje `bin/check`
+(upozorní 60 dní a zlyhá 21 dní pred koncom). Ručne:
 
 ```sh
 docker run --rm -v "$PWD/security_production:/s:ro" eclipse-temurin:21-jre sh -c \

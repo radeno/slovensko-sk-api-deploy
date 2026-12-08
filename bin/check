@@ -91,5 +91,74 @@ fi
 echo "$policies" | grep -qE '^src 100\.0\.0\.0/8 dst 100\.0\.0\.0/8' \
   && bad 'bypass policy pre 100.0.0.0/8: spojenia na ÚPVS by obišli tunel'
 
+# Certifikáty s koncom platnosti: HTTPS (Let's Encrypt sa obnovuje sám 30 dní pred koncom, kratšia platnosť
+# = obnova zlyháva) a TLS certifikáty ÚPVS. API verí len tým v truststore: keď ÚPVS certifikát vymení (najneskôr
+# pri konci jeho platnosti), nový treba do truststoru pridať (docs/certifikaty.md), inak volania ÚPVS zlyhajú.
+WARN_DAYS=${CERT_WARN_DAYS:-60}
+FAIL_DAYS=${CERT_FAIL_DAYS:-21}
+warn() { printf '  ! %s\n' "$*"; }
+certs=$(mktemp -d)
+trap 'rm -rf "$certs"' EXIT
+pem_only() { sed -ne '/-BEGIN CERTIFICATE-/,/-END CERTIFICATE-/p'; }
+# cert_days POPIS SÚBOR: koniec platnosti (prvého) certifikátu v súbore
+cert_days() {
+  end=$(openssl x509 -noout -enddate -in "$2" 2>/dev/null | cut -d= -f2)
+  if [ -z "$end" ]; then bad "$1: certifikát sa nedá prečítať"; return; fi
+  until=$(date -d "$end" +%Y-%m-%d)
+  left=$((($(date -d "$end" +%s) - $(date +%s)) / 86400))
+  if [ "$left" -lt 0 ]; then
+    bad "$1 vypršal $until"
+  elif [ "$left" -lt "$FAIL_DAYS" ]; then
+    bad "$1 vyprší $until (o $left dní)"
+  elif [ "$left" -lt "$WARN_DAYS" ]; then
+    warn "$1 vyprší $until (o $left dní)"
+  else
+    ok "$1 platí do $until"
+  fi
+}
+
+echo "Certifikáty HTTPS (Let's Encrypt)"
+for host in $(val STAGING_HOST) $(val PRODUCTION_HOST); do
+  openssl s_client -connect 127.0.0.1:8443 -servername "$host" </dev/null 2>/dev/null | pem_only >"$certs/https.pem"
+  if openssl x509 -noout -checkhost "$host" -in "$certs/https.pem" 2>/dev/null | grep -q 'does match'; then
+    cert_days "$host" "$certs/https.pem"
+  else
+    bad "$host: nginx-proxy nemá certifikát pre túto doménu (log nginx-proxy-acme)"
+  fi
+done
+
+# upvs SLUŽBA TRUSTSTORE HOST:PORT…: certifikát, ktorý ÚPVS posiela cez tunel, je v truststore API a platí
+upvs() {
+  service=$1 store=$2
+  shift 2
+  docker compose exec -T "$service" keytool -list -rfc -keystore "/app/security/tls/$store" -storepass password \
+    2>/dev/null | pem_only >"$certs/trust.pem"
+  if [ ! -s "$certs/trust.pem" ]; then
+    bad "$store: nedá sa prečítať (keytool v kontajneri $service)"
+    return
+  fi
+  for target in "$@"; do
+    openssl s_client -connect "172.17.0.1:${target#*:}" -servername "${target%:*}" -showcerts </dev/null 2>/dev/null |
+      pem_only >"$certs/chain.pem"
+    if [ ! -s "$certs/chain.pem" ]; then
+      bad "$target: ÚPVS neodpovedá cez tunel"
+      continue
+    fi
+    openssl x509 -in "$certs/chain.pem" >"$certs/leaf.pem"
+    if openssl verify -no_check_time -partial_chain -CAfile "$certs/trust.pem" -untrusted "$certs/chain.pem" \
+      "$certs/leaf.pem" >/dev/null 2>&1; then
+      cert_days "$target" "$certs/leaf.pem"
+    else
+      bad "$target: ÚPVS posiela certifikát, ktorý nie je v $store (vymenil ho: docs/certifikaty.md)"
+    fi
+  done
+}
+echo "Certifikáty ÚPVS FIX (truststore web_staging)"
+upvs web_staging upvs_fix.truststore iamwse.upvsfix.gov.sk:8581 iamwse.upvsfix.gov.sk:7017 \
+  eschranka.upvsfixnew.gov.sk:443 uir.upvsfixnew.gov.sk:443 usr.upvsfixnew.gov.sk:443
+echo "Certifikáty ÚPVS PROD (truststore web_production)"
+upvs web_production upvs_prod.truststore iamwse.slovensko.sk:8581 iamwse.slovensko.sk:7017 \
+  eschranka1.slovensko.sk:443 uir.slovensko.sk:443 usr.slovensko.sk:443
+
 if [ "$failed" -eq 0 ]; then echo "OK"; else echo "PROBLÉM (vyššie)"; fi
 exit "$failed"
