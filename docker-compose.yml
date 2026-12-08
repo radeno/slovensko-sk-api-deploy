@@ -202,13 +202,16 @@ services:
       LETSENCRYPT_EMAIL: ${LETSENCRYPT_EMAIL:?}
 
   # Synchronizácia eForm (EFORM_SYNC_SUBJECT v .env_staging): clock plánuje úlohy
-  # (denne o 5:00), worker ich vykonáva.
+  # (denne o 5:00), worker ich vykonáva. Treba ju len pre formuláre, preto je voliteľná:
+  # beží iba s profilom eform-sync (COMPOSE_PROFILES v .env, nastavuje bin/setup).
   clock_staging:
     <<: *api-staging
+    profiles: ["eform-sync"]
     command: bundle exec clockwork config/clock.rb
 
   worker_staging:
     <<: *api-staging
+    profiles: ["eform-sync"]
     command: bundle exec rake jobs:work
 
   # --- Production: ÚPVS PROD -------------------------------------------------

@@ -23,7 +23,7 @@ web_* ─► eschranka/uir/usr/iamwse.* = host-gateway (172.17.0.1)
 | `haproxy` | verejný 443 → nginx-proxy; API → ÚPVS podľa SNI cez tunel (host network) |
 | `nginx-proxy`, `nginx-proxy-acme` | HTTPS a certifikáty Let's Encrypt |
 | `web_staging`, `web_production` | slovensko-sk-api pre FIX a PROD |
-| `clock_staging`, `worker_staging` | denná synchronizácia eForm (o 5:00) |
+| `clock_staging`, `worker_staging` | denná synchronizácia eForm na FIX (o 5:00); voliteľné, len pre formuláre (profil `eform-sync`) |
 | `postgres*`, `redis_*` | dáta API |
 | `wireguard` | VPN pre prácu na FIX (FIX púšťa len IP servera) |
 
@@ -56,8 +56,9 @@ Na serveri v adresári projektu, ako root (`sudo -i`):
 | záloha | `bin/backup` |
 | logy | `docker compose logs --since 1h <služba>` |
 | tunel | `docker compose exec ipsec swanctl --list-sas` |
-| synchronizácia eForm hneď | `docker compose exec clock_staging bundle exec rake eform:sync` |
-| nová verzia API | `docker compose pull web_staging web_production clock_staging worker_staging && docker compose up -d` |
+| synchronizácia eForm hneď | `docker compose exec clock_staging bundle exec rake eform:sync` (len so zapnutou synchronizáciou) |
+| zapnúť/vypnúť synchronizáciu eForm | `bin/setup` (otázka po e-maile); vypnutá: `docker compose rm -sf clock_staging worker_staging` |
+| nová verzia API | `docker compose pull web_staging web_production && docker compose up -d` (synchronizácia má ten istý image) |
 
 Reštart servera netreba riešiť: všetko nabehne samo. Dáta (databázy, certifikáty) sú vo volumes a `up -d` ich nemení.
 

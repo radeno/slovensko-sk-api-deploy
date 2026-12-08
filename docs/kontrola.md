@@ -20,6 +20,8 @@ Služby
   ✓ web_staging  Up 27 hours
   ✓ wireguard  Up 27 hours
   ✓ worker_staging  Up 27 hours
+Synchronizácia eForm
+  ✓ zapnutá (profil eform-sync)
 Porty
   ✓ verejný 443 (haproxy)
   ✓ verejný 80 (nginx-proxy, Let's Encrypt)
@@ -42,6 +44,7 @@ OK
 | Časť | Čo overí |
 | --- | --- |
 | Služby | všetky služby z compose bežia (`Up`) |
+| Synchronizácia eForm | zapnutá (profil `eform-sync`) a `.env_staging` má `EFORM_SYNC_SUBJECT`; vypnutá a nezostali po nej kontajnery |
 | Porty | 443 a 80 počúvajú pre internet; 8443 len na `127.0.0.1` (zvonka nedostupný); HAProxy pre kontajnery na `172.17.0.1:8581`; WireGuard 51820/udp; IPsec 4500/udp |
 | Health | `/health` FIX aj PROD vráti `pass`. API pri tom získa token zo STS na ÚPVS a zavolá službu eForm, takže prejde celou cestou: nginx-proxy → API → HAProxy → IPsec → ÚPVS |
 | IPsec | IKE spojenie s NASES nadviazané, tunel (CHILD_SA) nainštalovaný, IPsec policy pre ÚPVS subnet v jadre hosta a žiadna bypass policy pre 100.0.0.0/8 (s ňou by spojenia na ÚPVS obišli tunel) |
@@ -59,4 +62,5 @@ OK
 | `✗ bypass policy pre 100.0.0.0/8` | strongSwan s pluginom bypass-lan (image nezostavený z `ipsec/Dockerfile`) | `docker compose build --no-cache ipsec && docker compose up -d ipsec` |
 | `✗ verejný 443 (haproxy)` | port 443 drží iná služba (napr. systémový HAProxy alebo nginx) | `ss -ltnp \| grep ':443 '`, systémovú službu vypnúť |
 | `✗ 8443 je otvorený do internetu` | v `docker-compose.yml` sa zmenilo `127.0.0.1:8443:443` | vrátiť a `docker compose up -d nginx-proxy` |
+| `✗ jej kontajnery ešte existujú` | synchronizácia eForm sa vypla (`COMPOSE_PROFILES`), bežiace kontajnery tým nezaniknú | `docker compose rm -sf clock_staging worker_staging` |
 | služba nie je `Up` | služba padla alebo sa reštartuje | `docker compose logs --tail 50 <služba>` |

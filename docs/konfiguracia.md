@@ -23,6 +23,7 @@ API pre ÚPVS FIX (staging), doména: upvs-fix.example.sk
 API pre ÚPVS PROD (production), doména: upvs.example.sk
 WireGuard VPN, doména (alebo IP) tohto servera: vpn.example.sk
 E-mail pre Let's Encrypt (upozornenia na koniec platnosti): admin@example.sk
+Synchronizácia eForm na FIX (clock_staging, worker_staging; treba ju len pre formuláre)? [a/N]: a
 Od NASES (XLS k IPsec tunelu; docs/konfiguracia.md):
 Verejná IPv4 tohto servera (NASES: záložka „IPsec LAN to LAN“, „Remote VPN gateway IP address ( ES site )“): 203.0.113.10
 VPN gateway NASES (NASES: záložka „IPsec LAN to LAN“): 198.51.100.20
@@ -53,7 +54,7 @@ Source IP pre PROD, 10. adresa subnetu (NASES: „Rozhranie ES TunelIP“, PROD)
   SECRET_KEY_BASE: vygenerovaný
   STS_HEALTH_SUBJECT, {sub} keystoru, ktorý kontroluje /health [ico-00000000]: 
   SSO_PROXY_SUBJECT, {sub} pre prihlásenie cez proxy (prázdne = nepoužíva sa): 
-  EFORM_SYNC_SUBJECT, {sub} pre dennú synchronizáciu eForm (- = vypnutá) [ico-00000000]: 
+  EFORM_SYNC_SUBJECT, {sub} pre dennú synchronizáciu eForm [ico-00000000]: 
   .env_staging: zapísaný
 
 == .env_production: slovensko-sk-api pre ÚPVS PROD
@@ -167,4 +168,5 @@ vzory s komentármi sú v `.env_*.example`.
 - `UPVS_KS_SALT`, `UPVS_PK_SALT`: salt pre heslá keystorov na PROD (heslo = hex SHA1 z `{salt}:{sub}`). Patria ku
   keystorom v `security_production/sts`; **nikdy nové**, len kopírovať spolu s nimi. Na FIX je heslo `password`.
 - `STS_HEALTH_SUBJECT`, `SSO_PROXY_SUBJECT`, `EFORM_SYNC_SUBJECT`: `{sub}` = názov keystoru
-  `security_*/sts/{sub}_{fix|prod}.keystore`. `EFORM_SYNC_SUBJECT` (len staging) zapína synchronizáciu eForm.
+  `security_*/sts/{sub}_{fix|prod}.keystore`. `EFORM_SYNC_SUBJECT` (len staging) je subjekt synchronizácie eForm;
+  tá beží len s profilom `eform-sync` v `COMPOSE_PROFILES` (`.env`), lebo ju treba iba pre formuláre.

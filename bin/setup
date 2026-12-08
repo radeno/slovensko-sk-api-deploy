@@ -111,6 +111,7 @@ check_upvs() {
   return 1
 }
 check_subject() { [ -z "$1" ] || printf '%s' "$1" | grep -qE '^[A-Za-z0-9_.-]+$'; }
+check_subject_set() { [ -n "$1" ] && check_subject "$1"; }
 
 # --- Otázky -----------------------------------------------------------------------
 
@@ -221,6 +222,25 @@ ask PRODUCTION_HOST "API pre ÚPVS PROD (production), doména" "$(old PRODUCTION
 ask WIREGUARD_HOST "WireGuard VPN, doména (alebo IP) tohto servera" "$(old WIREGUARD_HOST)" check_host
 ask LETSENCRYPT_EMAIL "E-mail pre Let's Encrypt (upozornenia na koniec platnosti)" "$(old LETSENCRYPT_EMAIL)" check_email
 
+# Synchronizácia eForm (clock_staging, worker_staging) je len pre formuláre: profil eform-sync v COMPOSE_PROFILES.
+# Starší .env bez COMPOSE_PROFILES: zapnutá, ak ju zapína .env_staging (EFORM_SYNC_SUBJECT), ako doteraz.
+other_profiles=
+def=n
+if grep -q '^COMPOSE_PROFILES=' .env 2>/dev/null; then
+  old_profiles=$(old COMPOSE_PROFILES)
+  IFS=,
+  for p in $old_profiles; do
+    if [ "$p" = eform-sync ]; then def=a; elif [ -n "$p" ]; then other_profiles="$other_profiles,$p"; fi
+  done
+  unset IFS
+elif [ -n "$(env_val .env_staging EFORM_SYNC_SUBJECT)" ]; then
+  def=a
+fi
+eform_sync=0
+if confirm "Synchronizácia eForm na FIX (clock_staging, worker_staging; treba ju len pre formuláre)?" "$def"; then eform_sync=1; fi
+COMPOSE_PROFILES=${other_profiles#,}
+if [ "$eform_sync" = 1 ]; then COMPOSE_PROFILES=${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}eform-sync; fi
+
 say "Od NASES (XLS k IPsec tunelu; docs/konfiguracia.md):"
 detected=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
 def=$(old GOVNET_LOCAL)
@@ -254,7 +274,7 @@ for env in FIX PROD; do
   done
 done
 
-known='API_IMAGE|STAGING_HOST|PRODUCTION_HOST|WIREGUARD_HOST|LETSENCRYPT_EMAIL|GOVNET_LOCAL|GOVNET_PEER|GOVNET_PEER_ID|GOVNET_SUBNET|UPVS_FIX_SOURCE|UPVS_PROD_SOURCE|GOVNET_REMOTE_SUBNET|UPVS_(FIX|PROD)_(IAM|ESCHRANKA|UIR|USR)'
+known='API_IMAGE|COMPOSE_PROFILES|STAGING_HOST|PRODUCTION_HOST|WIREGUARD_HOST|LETSENCRYPT_EMAIL|GOVNET_LOCAL|GOVNET_PEER|GOVNET_PEER_ID|GOVNET_SUBNET|UPVS_FIX_SOURCE|UPVS_PROD_SOURCE|GOVNET_REMOTE_SUBNET|UPVS_(FIX|PROD)_(IAM|ESCHRANKA|UIR|USR)'
 others=
 if [ -f .env ]; then
   others=$(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' .env | grep -vE "^($known)=" || true)
@@ -270,6 +290,9 @@ tmp=$(mktemp .env.tmp.XXXXXX)
   env_line PRODUCTION_HOST "$PRODUCTION_HOST"
   env_line WIREGUARD_HOST "$WIREGUARD_HOST"
   env_line LETSENCRYPT_EMAIL "$LETSENCRYPT_EMAIL"
+  say
+  say "# Voliteľné služby: eform-sync = synchronizácia eForm (clock_staging, worker_staging), len pre formuláre"
+  env_line COMPOSE_PROFILES "$COMPOSE_PROFILES"
   say
   say "# Tunel do GovNetu (NASES); pre-shared key je v secrets/govnet_psk"
   env_line GOVNET_LOCAL "$GOVNET_LOCAL"
@@ -342,13 +365,18 @@ setup_api() { # staging|production fix|prod
       [ -n "$(env_val "$f" $k)" ] || warn "$f: $k je prázdne"
     done
     [ "$(env_val "$f" UPVS_ENV)" = "$2" ] || warn "$f: UPVS_ENV má byť $2"
-    if [ "$1" = staging ] && ! grep -q '^EFORM_SYNC_SUBJECT=' "$f"; then
-      if confirm "  Chýba EFORM_SYNC_SUBJECT. Doplniť (denná synchronizácia eForm)?" a; then
-        ask sync "  EFORM_SYNC_SUBJECT" "$(env_val "$f" STS_HEALTH_SUBJECT)" check_subject
-        cp -p "$f" "$f.$STAMP.bak"
-        { say "# Denná synchronizácia eForm (clock_staging, worker_staging)"; env_line EFORM_SYNC_SUBJECT "$sync"; } >>"$f"
-        note "$f: EFORM_SYNC_SUBJECT doplnený (pôvodný uložený ako $f.$STAMP.bak)"
-      fi
+    if [ "$1" = staging ] && [ "$eform_sync" = 1 ] && [ -z "$(env_val "$f" EFORM_SYNC_SUBJECT)" ]; then
+      note "synchronizácia eForm je zapnutá, ale $f nemá EFORM_SYNC_SUBJECT"
+      ask sync "  EFORM_SYNC_SUBJECT, {sub} pre dennú synchronizáciu eForm" "$(env_val "$f" STS_HEALTH_SUBJECT)" check_subject_set
+      tmp=$(mktemp "$f.tmp.XXXXXX")
+      {
+        grep -v '^EFORM_SYNC_SUBJECT=' "$f" || true
+        say "# Denná synchronizácia eForm (clock_staging, worker_staging)"
+        env_line EFORM_SYNC_SUBJECT "$sync"
+      } >"$tmp"
+      install_file "$f" "$tmp"
+    elif [ "$1" = staging ] && [ "$eform_sync" = 0 ] && [ -n "$(env_val "$f" EFORM_SYNC_SUBJECT)" ]; then
+      note "synchronizácia eForm je vypnutá: EFORM_SYNC_SUBJECT v $f sa nepoužije"
     fi
     return 0
   fi
@@ -375,8 +403,8 @@ setup_api() { # staging|production fix|prod
   ask sts "  STS_HEALTH_SUBJECT, {sub} keystoru, ktorý kontroluje /health" "$only" check_subject
   ask sso "  SSO_PROXY_SUBJECT, {sub} pre prihlásenie cez proxy (prázdne = nepoužíva sa)" "" check_subject
   sync=
-  if [ "$1" = staging ]; then
-    ask sync "  EFORM_SYNC_SUBJECT, {sub} pre dennú synchronizáciu eForm (- = vypnutá)" "$sts" check_subject
+  if [ "$1" = staging ] && [ "$eform_sync" = 1 ]; then
+    ask sync "  EFORM_SYNC_SUBJECT, {sub} pre dennú synchronizáciu eForm" "$sts" check_subject_set
   fi
 
   tmp=$(mktemp "$f.tmp.XXXXXX")
@@ -502,6 +530,10 @@ if [ "$fresh" = 1 ]; then
   note "docker compose run --rm web_production bundle exec rails db:create db:migrate"
 fi
 note "docker compose up -d && bin/check"
+if [ "$eform_sync" = 0 ] && [ -n "$(docker ps -aq --filter label=com.docker.compose.project=slovensko-sk-api \
+  --filter label=com.docker.compose.service=clock_staging 2>/dev/null)" ]; then
+  note "synchronizácia eForm je vypnutá, jej kontajnery ešte existujú: docker compose rm -sf clock_staging worker_staging"
+fi
 if [ "$problems" -eq 0 ]; then
   say "Žiadne problémy."
 else

@@ -26,6 +26,22 @@ docker compose ps --all --format '{{.Service}}	{{.Status}}' | while IFS='	' read
 done
 docker compose ps --all --format '{{.Status}}' | grep -qv '^Up' && failed=1
 
+# Voliteľná: len s profilom eform-sync (COMPOSE_PROFILES v .env). Vypnutím profilu bežiace kontajnery nezaniknú.
+echo "Synchronizácia eForm"
+if docker compose config --services 2>/dev/null | grep -qx clock_staging; then
+  if [ -n "$(sed -n 's/^EFORM_SYNC_SUBJECT=//p' .env_staging 2>/dev/null | tail -n 1)" ]; then
+    ok 'zapnutá (profil eform-sync)'
+  else
+    bad 'zapnutá, ale .env_staging nemá EFORM_SYNC_SUBJECT (bin/setup)'
+  fi
+else
+  ok 'vypnutá (COMPOSE_PROFILES bez eform-sync)'
+  if [ -n "$(docker ps -aq --filter label=com.docker.compose.project=slovensko-sk-api \
+    --filter label=com.docker.compose.service=clock_staging)" ]; then
+    bad 'jej kontajnery ešte existujú: docker compose rm -sf clock_staging worker_staging'
+  fi
+fi
+
 echo "Porty"
 listening=$(ss -ltnu)
 port() { if echo "$listening" | grep -qE "$1"; then ok "$2"; else bad "$2"; fi; }
